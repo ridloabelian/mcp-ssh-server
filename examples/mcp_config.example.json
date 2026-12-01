@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "ssh-fleet-stdio": {
+      "command": "/home/youruser/.local/bin/mcp-ssh-server",
+      "args": [
+        "--config",
+        "/home/youruser/.config/mcp-ssh-server/hosts.yaml",
+        "--discover-tailscale"
+      ]
+    },
+    "ssh-fleet-http": {
+      "serverUrl": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
+    }
+  }
+}

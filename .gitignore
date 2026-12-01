@@ -1,0 +1,32 @@
+# Binaries & build artifacts
+/mcp-ssh-server
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Local config & secrets (never commit real hosts/tokens/keys)
+hosts.yaml
+hosts.yml
+hosts.local.yaml
+*.local.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+known_hosts
+audit.jsonl
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

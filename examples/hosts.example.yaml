@@ -1,0 +1,63 @@
+defaults:
+  user: deploy
+  port: 22
+  identity_file: ~/.ssh/id_ed25519
+  known_hosts_file: ~/.ssh/known_hosts
+  tier: readonly
+  connect_timeout_sec: 15
+  command_timeout_sec: 30
+  max_output_bytes: 262144
+  max_sessions_per_host: 4
+  denied_paths:
+    - "**/.env"
+    - "**/.env.*"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/id_rsa*"
+    - "**/id_ed25519*"
+    - "/etc/shadow"
+    - "/etc/gshadow"
+
+hosts:
+  prod-web-01:
+    host: web-01.example.com
+    port: 22
+    user: ro-agent
+    tier: readonly
+    tags:
+      - prod
+      - web
+    description: Production edge node (read-only triage)
+
+  staging-app:
+    host: 192.0.2.10
+    port: 22
+    user: deploy
+    tier: ops
+    tags:
+      - staging
+      - app
+    proxy_jump: bastion
+    allowed_paths:
+      - /srv/app
+      - /var/log/app
+    description: Staging application host behind bastion
+
+  bastion:
+    host: bastion.example.com
+    port: 2222
+    user: jump
+    tier: readonly
+    tags:
+      - bastion
+    description: SSH jump host
+
+  mesh-node-01:
+    host: 100.64.0.10
+    port: 22
+    user: ops
+    tier: dev
+    tags:
+      - tailscale
+      - dev
+    description: Development workstation over private mesh
