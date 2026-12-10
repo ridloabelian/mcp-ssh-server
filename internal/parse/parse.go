@@ -11,10 +11,11 @@ import (
 )
 
 var (
-	uptimeLoadRe = regexp.MustCompile(`load averages?:\s*([0-9.]+),?\s+([0-9.]+),?\s+([0-9.]+)`)
-	uptimeUserRe = regexp.MustCompile(`(\d+)\s+users?`)
-	uptimeSpanRe = regexp.MustCompile(`up\s+(.+?),\s+\d+\s+users?`)
-	uptimeTimeRe = regexp.MustCompile(`^\s*(\d{1,2}:\d{2}(?::\d{2})?)`)
+	uptimeLoadRe        = regexp.MustCompile(`load averages?:\s*([0-9.]+),?\s+([0-9.]+),?\s+([0-9.]+)`)
+	uptimeUserRe        = regexp.MustCompile(`(\d+)\s+users?`)
+	uptimeSpanRe        = regexp.MustCompile(`up\s+(.+?),\s+\d+\s+users?`)
+	uptimeSpanNoUsersRe = regexp.MustCompile(`up\s+(.+?),\s+load averages?:`)
+	uptimeTimeRe        = regexp.MustCompile(`^\s*(\d{1,2}:\d{2}(?::\d{2})?)`)
 )
 
 // CommandOutput attempts to parse stdout from recognized commands into structured JSON-ready values.
@@ -25,7 +26,6 @@ func CommandOutput(command, stdout string) (any, string) {
 		return nil, ""
 	}
 
-	base := baseCommand(command)
 	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
 		var v any
 		if err := json.Unmarshal([]byte(trimmed), &v); err == nil {
@@ -36,6 +36,11 @@ func CommandOutput(command, stdout string) (any, string) {
 		return ndjson, "ndjson"
 	}
 
+	if hasShellPipelineOrChain(command) {
+		return nil, ""
+	}
+
+	base := baseCommand(command)
 	switch base {
 	case "df":
 		if rows := parseDF(trimmed); len(rows) > 0 {
@@ -55,6 +60,44 @@ func CommandOutput(command, stdout string) (any, string) {
 		}
 	}
 	return nil, ""
+}
+
+func hasShellPipelineOrChain(cmd string) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inDouble = !inDouble
+			continue
+		}
+		if inDouble {
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			continue
+		}
+		if ch == '|' || ch == ';' || ch == '&' {
+			return true
+		}
+	}
+	return false
 }
 
 func baseCommand(command string) string {
@@ -106,22 +149,53 @@ func parseDF(s string) []map[string]string {
 	if len(header) < 6 || !strings.EqualFold(header[0], "Filesystem") {
 		return nil
 	}
+
+	hasType := len(header) >= 7 && strings.EqualFold(header[1], "Type")
+	isMacOS := len(header) >= 9 && strings.EqualFold(header[4], "Capacity") && strings.EqualFold(header[5], "iused")
+
 	rows := make([]map[string]string, 0, len(lines)-1)
 	for _, line := range lines[1:] {
 		fields := strings.Fields(line)
-		if len(fields) < 6 {
-			continue
+		switch {
+		case isMacOS:
+			if len(fields) < 9 {
+				continue
+			}
+			rows = append(rows, map[string]string{
+				"filesystem":  fields[0],
+				"size":        fields[1],
+				"used":        fields[2],
+				"available":   fields[3],
+				"use_percent": fields[4],
+				"mounted_on":  strings.Join(fields[8:], " "),
+			})
+		case hasType:
+			if len(fields) < 7 {
+				continue
+			}
+			rows = append(rows, map[string]string{
+				"filesystem":  fields[0],
+				"type":        fields[1],
+				"size":        fields[2],
+				"used":        fields[3],
+				"available":   fields[4],
+				"use_percent": fields[5],
+				"mounted_on":  strings.Join(fields[6:], " "),
+			})
+		default:
+			if len(fields) < 6 {
+				continue
+			}
+			// Mounted on can theoretically contain spaces; join remaining columns.
+			rows = append(rows, map[string]string{
+				"filesystem":  fields[0],
+				"size":        fields[1],
+				"used":        fields[2],
+				"available":   fields[3],
+				"use_percent": fields[4],
+				"mounted_on":  strings.Join(fields[5:], " "),
+			})
 		}
-		// Mounted on can theoretically contain spaces; join remaining columns.
-		mountPoint := strings.Join(fields[5:], " ")
-		rows = append(rows, map[string]string{
-			"filesystem":  fields[0],
-			"size":        fields[1],
-			"used":        fields[2],
-			"available":   fields[3],
-			"use_percent": fields[4],
-			"mounted_on":  mountPoint,
-		})
 	}
 	return rows
 }
@@ -166,6 +240,8 @@ func parseUptime(s string) map[string]any {
 		out["time"] = m[1]
 	}
 	if m := uptimeSpanRe.FindStringSubmatch(s); len(m) == 2 {
+		out["uptime"] = strings.TrimSpace(m[1])
+	} else if m := uptimeSpanNoUsersRe.FindStringSubmatch(s); len(m) == 2 {
 		out["uptime"] = strings.TrimSpace(m[1])
 	}
 	if m := uptimeUserRe.FindStringSubmatch(s); len(m) == 2 {

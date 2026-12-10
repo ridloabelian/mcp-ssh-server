@@ -115,3 +115,48 @@ func TestMissingEnvFailsClosed(t *testing.T) {
 		t.Fatalf("expected error for unset env placeholder")
 	}
 }
+
+func TestStrictYAMLAndExplicitHostKeyOverrideAndAllowedLocalPaths(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Unknown YAML field must fail closed.
+	badPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badPath, []byte("hosts:\n  a:\n    host: 192.0.2.1\n    unknown_typo_field: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(LoadOptions{ConfigPath: badPath, LoadSSHConfig: false}); err == nil {
+		t.Fatalf("expected error for unknown YAML field")
+	}
+
+	// 2. Explicit insecure_ignore_host_key: false overrides defaults: true, and allowed_local_paths is normalized.
+	t.Setenv("LOCAL_TRANSFER_ROOT", filepath.Join(dir, "transfers"))
+	goodPath := filepath.Join(dir, "good.yaml")
+	yamlBody := `
+defaults:
+  insecure_ignore_host_key: true
+  allowed_local_paths:
+    - "${ENV:LOCAL_TRANSFER_ROOT}/sub/../"
+hosts:
+  strict-host:
+    host: 192.0.2.10
+    insecure_ignore_host_key: false
+  inherited-host:
+    host: 192.0.2.11
+`
+	if err := os.WriteFile(goodPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(LoadOptions{ConfigPath: goodPath, LoadSSHConfig: false})
+	if err != nil {
+		t.Fatalf("Load valid config failed: %v", err)
+	}
+	if cfg.Hosts["strict-host"].InsecureIgnoreHost {
+		t.Fatalf("strict-host explicit insecure_ignore_host_key=false must override defaults=true")
+	}
+	if !cfg.Hosts["inherited-host"].InsecureIgnoreHost {
+		t.Fatalf("inherited-host should inherit defaults.insecure_ignore_host_key=true")
+	}
+	if len(cfg.Defaults.AllowedLocalPaths) != 1 || cfg.Defaults.AllowedLocalPaths[0] != filepath.Join(dir, "transfers") {
+		t.Fatalf("unexpected allowed_local_paths: %v", cfg.Defaults.AllowedLocalPaths)
+	}
+}

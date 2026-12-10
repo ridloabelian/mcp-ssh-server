@@ -5,12 +5,12 @@ A zero-agent, single-binary **Model Context Protocol (MCP)** server in Go for ma
 ## Design Principles
 
 - **Zero-Agent Fleet Control**: Connects directly over standard SSHv2 & SFTPv3 with persistent connection pooling, keepalive checks, and per-host concurrency semaphores — nothing to install on target hosts.
-- **Bash AST Policy Engine (`mvdan.cc/sh/v3`)**: Parses every command into a full Bash syntax tree before dialing. Safe triage pipelines (`ps aux | grep nginx`, `journalctl -u ssh | tail -n 20`, `ip -j addr show`) work seamlessly in `readonly` mode, while mutating flags (`sed -i`, `find -delete/-exec`, `awk system()`, `systemctl stop`, `ip addr add`), write redirects, dynamic command expansion (`$CMD`), and denied file targets are rejected cleanly.
-- **Per-Host Risk Tiers**: Assign `readonly`, `ops`, or `dev` independently to each host, plus optional `allowed_paths` and default `denied_paths` (`**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa*`, `**/id_ed25519*`, `/etc/shadow`, `/etc/gshadow`).
-- **Strict Host Key & Bastion Support**: Verifies remote host keys against `known_hosts` by default (opt-out only per host via `insecure_ignore_host_key: true`) and tunnels natively through multi-hop `ProxyJump` hosts.
-- **Secret Hygiene & Bounded Context**: Credentials stay in environment variables (`${ENV:VAR_NAME}`), `ssh-agent`, or key files — never in MCP tool arguments. Command stdout/stderr, file reads, and JSONL audit logs automatically redact private keys, Bearer tokens, AWS/GitHub/Slack/API tokens, DB URLs, and `SECRET=...` assignments, with UTF-8-safe head+tail truncation.
+- **Bash AST Policy Engine (`mvdan.cc/sh/v3`)**: Parses every command into a full Bash syntax tree before dialing. Safe triage pipelines (`ps aux | grep nginx`, `journalctl -u ssh | tail -n 20`, `ip -j addr show`) work seamlessly in `readonly` mode, while mutating flags (`sed -i`, `sed 1s/.../e`, `sed 1r`, `find -delete/-exec`, `awk system()/@include`, `systemctl stop`, `ip addr add`), write redirects, dynamic command expansion (`$CMD`), wrapper-bypassed commands (`sudo`, `env`, `timeout`, `xargs`, `eval`), and denied file targets are rejected cleanly.
+- **Per-Host Risk Tiers & Strict Config**: Assign `readonly`, `ops`, or `dev` independently to each host, plus optional `allowed_paths`, `defaults.allowed_local_paths` / `--local-root` for SFTP transfers, and default `denied_paths` (`**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa*`, `**/id_ed25519*`, `/etc/shadow`, `/etc/gshadow`). YAML configs use strict unknown-field checking (`KnownFields`) so configuration typos fail closed.
+- **Strict Host Key & Bastion Support**: Verifies remote host keys against `known_hosts` by default (opt-out only per host via `insecure_ignore_host_key: true`) and tunnels natively through single or comma-separated multi-hop `ProxyJump` chains (`bastion1,bastion2`).
+- **Secret Hygiene & Bounded Context**: Credentials stay in environment variables (`${ENV:VAR_NAME}`), `ssh-agent`, or key files — never in MCP tool arguments. Command stdout/stderr, file reads, unified diff previews, background job commands, and JSONL audit logs automatically redact private keys, JWTs, Bearer/Basic headers, AWS/Google/GitHub/Slack/HF/Tailscale/API tokens, DB URLs, and `SECRET=...` / YAML / JSON assignments, with UTF-8-safe head+tail truncation.
 - **Atomic SFTP & Optimistic Concurrency**: `write_file` and `patch_file` use temporary files + `PosixRename`, support `dry_run` unified diff previews, and allow optimistic `expected_sha256` locking.
-- **Clean Dual Transports**: Runs over `stdio` (zero stdout log pollution; logs go strictly to `stderr`) and stateless **Streamable HTTP** (`--transport=http`, constant-time Bearer auth, loopback DNS rebinding protection, `Host` header allowlist, `/healthz`).
+- **Clean Dual Transports**: Runs over `stdio` (zero stdout log pollution; logs go strictly to `stderr`) and stateless **Streamable HTTP** (`--transport=http`, constant-time Bearer auth, loopback DNS rebinding protection, `Host` header allowlist, sanitized `X-Request-Id`, `/healthz`).
 
 ## Installation
 
@@ -19,7 +19,7 @@ A zero-agent, single-binary **Model Context Protocol (MCP)** server in Go for ma
 ```bash
 git clone https://github.com/ridloabelian/mcp-ssh-server.git
 cd mcp-ssh-server
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=v0.1.0" -o ~/.local/bin/mcp-ssh-server ./cmd/mcp-ssh-server
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=v0.2.0" -o ~/.local/bin/mcp-ssh-server ./cmd/mcp-ssh-server
 ```
 
 ### Cross-Compile Static Binaries
@@ -58,15 +58,28 @@ See [`examples/mcp_config.example.json`](examples/mcp_config.example.json) for c
 |---|---|---|
 | `list_hosts` | Yes | List inventory hosts, risk tiers, tags, sources, and optional parallel SSH latency probes |
 | `exec_command` | Tier-gated | Run a policy-validated shell command on one host with optional `df`/`free`/`uptime`/`ps`/JSON structured output |
-| `fleet_exec` | Tier-gated | Fan out a command across multiple hosts or a tag in parallel with independent per-host policy evaluation |
-| `host_snapshot` | Yes | Single-call health summary (OS, uptime/loadavg, CPU cores, memory, disks, failed systemd units, listening TCP ports) |
-| `tail_logs` | Yes | Bounded log reader for `journald`, `file` (policy-checked), `docker`, or `pm2` with literal `grep` filtering |
+| `fleet_exec` | Tier-gated | Fan out a command (with optional `workdir`) across multiple hosts or a tag in parallel with independent per-host policy evaluation |
+| `host_snapshot` | Yes | Single-call health summary (OS, distro, uptime/loadavg, CPU cores, memory with `/proc/meminfo` fallback, disks, failed systemd units, listening TCP ports) |
+| `tail_logs` | Yes | Bounded log reader for `journald`, `file` (symlink- & policy-checked), `docker`, `podman`, or `pm2` with optional `since` and literal `grep` filtering |
 | `read_file` | Yes | UTF-8-safe SFTP byte-range or line-range file reader with SHA-256 digest and secret redaction |
 | `list_dir` | Yes | SFTP directory listing and file metadata inspection |
-| `write_file` | No | Atomic SFTP write (`temp` + `PosixRename`) with octal permissions and `dry_run` unified diff preview |
-| `patch_file` | No | Atomic SFTP search/replace with optimistic `expected_sha256` lock and `dry_run` unified diff preview |
-| `transfer_file` | Tier-gated | Atomic SFTP `upload` or `download` between gateway and remote host with SHA-256 verification |
-| `job_manage` | Tier-gated | Start, poll incremental `cursor` output, list, or kill detached persistent remote background jobs |
+| `write_file` | No | Atomic SFTP write (`temp` + `PosixRename`) with octal permissions (`<= 0777`) and `dry_run` unified diff preview |
+| `patch_file` | No | Atomic SFTP search/replace with optimistic `expected_sha256` lock and redacted `dry_run` unified diff preview |
+| `transfer_file` | Tier-gated | Atomic SFTP `upload` or `download` between gateway and remote host with local symlink/`--local-root` checks and SHA-256 verification |
+| `job_manage` | Tier-gated | Start, poll incremental `cursor` output, list, kill, or `clean` detached persistent remote background jobs |
+
+## MCP Resources & Prompts
+
+### Resources
+
+- `ssh://hosts` (`application/json`): Non-secret inventory of all configured hosts, tiers, tags, and connection sources.
+- `ssh://hosts/{alias}` (`application/json`): Non-secret host metadata and effective security policy (`tier`, `allowed_paths`, `denied_paths`, session limits, timeouts).
+
+### Prompts
+
+- `triage_host` (`host`, optional `symptom`): Guided read-only triage workflow (`host_snapshot` → `tail_logs` → targeted read-only `exec_command`).
+- `fleet_health_check` (optional `tag`): Parallel SSH reachability and health audit (`list_hosts(probe=true)` → `fleet_exec`).
+- `safe_config_edit` (`host`, `path`, `goal`): Optimistic-concurrency edit workflow (`read_file` → `patch_file(dry_run=true, expected_sha256=...)` → review diff → apply → verify).
 
 ## Risk Tiers & Security Model
 
@@ -87,6 +100,7 @@ See [`examples/mcp_config.example.json`](examples/mcp_config.example.json) for c
 | `--ssh-config` | `MCP_LOAD_SSH_CONFIG` | `true` | Import concrete aliases from `~/.ssh/config` |
 | `--ssh-config-file` | `MCP_SSH_CONFIG_FILE` | `~/.ssh/config` | Custom OpenSSH config file path |
 | `--discover-tailscale` | `MCP_DISCOVER_TAILSCALE` | `false` | Auto-discover online peers via `tailscale status --json` |
+| `--local-root` | `MCP_LOCAL_ROOT` | `""` | Comma-separated allowed local directory roots for `transfer_file` |
 | `--transport` | `MCP_TRANSPORT` | `stdio` | Transport mode (`stdio` or `http`) |
 | `--listen` | `MCP_LISTEN` | `127.0.0.1:8080` | Bind address for HTTP transport |
 | `--endpoint` | `MCP_ENDPOINT` | `/mcp` | Streamable HTTP endpoint path |

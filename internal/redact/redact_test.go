@@ -27,6 +27,40 @@ func TestSecrets(t *testing.T) {
 			t.Errorf("secret %q leaked in output: %s", leak, got)
 		}
 	}
+
+	extra := strings.Join([]string{
+		"JWT=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+		"GOOGLE=AIzaSyDummyKeyValue1234567890abcdefghij",
+		"AWS_TEMP=ASIAIOSFODNN7EXAMPLE",
+		"HF=hf_abcdefghijklmnopqrstuvwxyz123456",
+		"TS=tskey-auth-k1234567890CNTRL-abcdefghijklmnop",
+		"Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
+		`{"password": "hunter2_json", "api_key": "raw_json_secret_val", "bytes_redacted": 0}`,
+		"db_password: yaml_secret_password\nauth_token: 'yaml_quoted_token'",
+	}, "\n")
+	extraGot, extraCount := Secrets(extra)
+	if extraCount < 9 {
+		t.Fatalf("expected at least 9 redactions in extra input, got %d; out=%s", extraCount, extraGot)
+	}
+	for _, leak := range []string{
+		"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+		"AIzaSyDummyKeyValue1234567890abcdefghij",
+		"ASIAIOSFODNN7EXAMPLE",
+		"hf_abcdefghijklmnopqrstuvwxyz123456",
+		"tskey-auth-k1234567890CNTRL-abcdefghijklmnop",
+		"dXNlcjpzZWNyZXRwYXNz",
+		"hunter2_json",
+		"raw_json_secret_val",
+		"yaml_secret_password",
+		"yaml_quoted_token",
+	} {
+		if strings.Contains(extraGot, leak) {
+			t.Errorf("extra secret %q leaked in output: %s", leak, extraGot)
+		}
+	}
+	if !strings.Contains(extraGot, `"bytes_redacted": 0`) {
+		t.Fatalf("non-secret JSON field was altered: %s", extraGot)
+	}
 }
 
 func TestTruncateHeadTailUTF8(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pkg/sftp"
 
@@ -27,10 +28,13 @@ type JobStatus struct {
 	Host          string `json:"host"`
 	JobID         string `json:"job_id"`
 	PID           int    `json:"pid,omitempty"`
+	Command       string `json:"command,omitempty"`
 	Running       bool   `json:"running"`
 	ExitCode      *int   `json:"exit_code,omitempty"`
 	Cursor        int64  `json:"cursor"`
 	NextCursor    int64  `json:"next_cursor"`
+	LogBytes      int64  `json:"log_bytes,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
 	Output        string `json:"output,omitempty"`
 	BytesRedacted int    `json:"bytes_redacted,omitempty"`
 }
@@ -60,20 +64,32 @@ func (p *Pool) StartJob(ctx context.Context, alias, command, workdir string) (*J
 	jobID := "job-" + randomHex(6)
 	encoded := base64.StdEncoding.EncodeToString([]byte(fullCmd))
 
-	launchScript := fmt.Sprintf(`set -eu
+	launchScript := fmt.Sprintf(`umask 077
+set -eu
 BASE="/tmp/.mcp-ssh-jobs-$(id -u)"
+[ -L "$BASE" ] && exit 1
 DIR="$BASE/%s"
 mkdir -p "$DIR"
 chmod 700 "$BASE" "$DIR"
 printf '%%s' %s | (base64 -d 2>/dev/null || base64 -D) > "$DIR/cmd.sh"
 chmod 700 "$DIR/cmd.sh"
+SHELL_BIN=sh
+command -v bash >/dev/null 2>&1 && SHELL_BIN=bash
 if command -v setsid >/dev/null 2>&1; then
-  nohup setsid sh -c 'sh "$1" >"$2" 2>&1; printf "%%s\n" "$?" >"$3"' _ "$DIR/cmd.sh" "$DIR/out.log" "$DIR/exit_code" </dev/null >/dev/null 2>&1 &
+  nohup setsid sh -c 'printf "%%s\n" "$$" > "$4"; "$5" "$1" >"$2" 2>&1; printf "%%s\n" "$?" >"$3"' _ "$DIR/cmd.sh" "$DIR/out.log" "$DIR/exit_code" "$DIR/pid" "$SHELL_BIN" </dev/null >/dev/null 2>&1 &
 else
-  nohup sh -c 'sh "$1" >"$2" 2>&1; printf "%%s\n" "$?" >"$3"' _ "$DIR/cmd.sh" "$DIR/out.log" "$DIR/exit_code" </dev/null >/dev/null 2>&1 &
+  nohup sh -c 'printf "%%s\n" "$$" > "$4"; "$5" "$1" >"$2" 2>&1; printf "%%s\n" "$?" >"$3"' _ "$DIR/cmd.sh" "$DIR/out.log" "$DIR/exit_code" "$DIR/pid" "$SHELL_BIN" </dev/null >/dev/null 2>&1 &
 fi
-printf '%%s\n' "$!" > "$DIR/pid"
-printf '%%s\n' "$!"`, jobID, shellQuote(encoded))
+BG_PID=$!
+i=0
+while [ ! -s "$DIR/pid" ] && [ "$i" -lt 40 ]; do
+  sleep 0.025 2>/dev/null || { sleep 1; break; }
+  i=$((i + 1))
+done
+if [ ! -s "$DIR/pid" ]; then
+  printf '%%s\n' "$BG_PID" > "$DIR/pid"
+fi
+cat "$DIR/pid"`, jobID, shellQuote(encoded))
 
 	res, err := p.Exec(ctx, alias, launchScript, "", 15, 8192)
 	if err != nil {
@@ -83,11 +99,14 @@ printf '%%s\n' "$!"`, jobID, shellQuote(encoded))
 		return nil, fmt.Errorf("launch background job exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	pid, _ := strconv.Atoi(strings.TrimSpace(res.Stdout))
+	cmdPreview, _ := redact.Secrets(strings.TrimSpace(command))
+	cmdPreview, _, _ = redact.TruncateHeadTailUTF8(cmdPreview, 256)
 
 	return &JobStatus{
 		Host:    alias,
 		JobID:   jobID,
 		PID:     pid,
+		Command: cmdPreview,
 		Running: true,
 		Cursor:  0,
 	}, nil
@@ -112,14 +131,23 @@ func (p *Pool) ReadJob(ctx context.Context, alias, jobID string, cursor int64, m
 
 	var status *JobStatus
 	err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
-		if _, statErr := sc.Stat(jobDir); statErr != nil {
+		dirInfo, statErr := sc.Stat(jobDir)
+		if statErr != nil {
 			return fmt.Errorf("job %q not found on %s", jobID, alias)
 		}
 
 		pid := readSFTPInt(sc, path.Join(jobDir, "pid"))
 		exitCodePtr := readSFTPIntPtr(sc, path.Join(jobDir, "exit_code"))
+		cmdPreview := readSFTPCmdPreview(sc, path.Join(jobDir, "cmd.sh"))
 
 		logPath := path.Join(jobDir, "out.log")
+		var logBytes int64
+		updatedAt := dirInfo.ModTime().UTC().Format(time.RFC3339)
+		if logInfo, logErr := sc.Stat(logPath); logErr == nil {
+			logBytes = logInfo.Size()
+			updatedAt = logInfo.ModTime().UTC().Format(time.RFC3339)
+		}
+
 		var chunk []byte
 		nextCursor := cursor
 		if f, openErr := sc.Open(logPath); openErr == nil {
@@ -143,10 +171,13 @@ func (p *Pool) ReadJob(ctx context.Context, alias, jobID string, cursor int64, m
 			Host:          alias,
 			JobID:         jobID,
 			PID:           pid,
+			Command:       cmdPreview,
 			Running:       exitCodePtr == nil,
 			ExitCode:      exitCodePtr,
 			Cursor:        cursor,
 			NextCursor:    nextCursor,
+			LogBytes:      logBytes,
+			UpdatedAt:     updatedAt,
 			Output:        sanitized,
 			BytesRedacted: redCount,
 		}
@@ -182,12 +213,14 @@ func (p *Pool) KillJob(ctx context.Context, alias, jobID string, force bool) (*J
 
 	var pid int
 	var exitCodePtr *int
+	var cmdPreview string
 	err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
 		if _, statErr := sc.Stat(jobDir); statErr != nil {
 			return fmt.Errorf("job %q not found on %s", jobID, alias)
 		}
 		pid = readSFTPInt(sc, path.Join(jobDir, "pid"))
 		exitCodePtr = readSFTPIntPtr(sc, path.Join(jobDir, "exit_code"))
+		cmdPreview = readSFTPCmdPreview(sc, path.Join(jobDir, "cmd.sh"))
 		return nil
 	})
 	if err != nil {
@@ -203,13 +236,28 @@ func (p *Pool) KillJob(ctx context.Context, alias, jobID string, force bool) (*J
 		if _, err := p.Exec(ctx, alias, killCmd, "", 10, 4096); err != nil {
 			return nil, err
 		}
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		_ = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
+			exitCodePtr = readSFTPIntPtr(sc, path.Join(jobDir, "exit_code"))
+			return nil
+		})
+	}
+
+	running := false
+	if exitCodePtr == nil && pid > 0 {
+		running = p.isRemotePIDAlive(ctx, alias, pid)
 	}
 
 	return &JobStatus{
 		Host:     alias,
 		JobID:    jobID,
 		PID:      pid,
-		Running:  false,
+		Command:  cmdPreview,
+		Running:  running,
 		ExitCode: exitCodePtr,
 	}, nil
 }
@@ -238,12 +286,22 @@ func (p *Pool) ListJobs(ctx context.Context, alias string) ([]JobStatus, error) 
 			jDir := path.Join(baseDir, info.Name())
 			pid := readSFTPInt(sc, path.Join(jDir, "pid"))
 			exitCodePtr := readSFTPIntPtr(sc, path.Join(jDir, "exit_code"))
+			cmdPreview := readSFTPCmdPreview(sc, path.Join(jDir, "cmd.sh"))
+			var logBytes int64
+			updatedAt := info.ModTime().UTC().Format(time.RFC3339)
+			if logInfo, logErr := sc.Stat(path.Join(jDir, "out.log")); logErr == nil {
+				logBytes = logInfo.Size()
+				updatedAt = logInfo.ModTime().UTC().Format(time.RFC3339)
+			}
 			jobs = append(jobs, JobStatus{
-				Host:     alias,
-				JobID:    info.Name(),
-				PID:      pid,
-				Running:  exitCodePtr == nil,
-				ExitCode: exitCodePtr,
+				Host:      alias,
+				JobID:     info.Name(),
+				PID:       pid,
+				Command:   cmdPreview,
+				Running:   exitCodePtr == nil,
+				ExitCode:  exitCodePtr,
+				LogBytes:  logBytes,
+				UpdatedAt: updatedAt,
 			})
 		}
 		return nil
@@ -258,6 +316,152 @@ func (p *Pool) ListJobs(ctx context.Context, alias string) ([]JobStatus, error) 
 		}
 	}
 	return jobs, nil
+}
+
+// CleanJobs removes finished background job directories on alias.
+// If jobID is non-empty, only that job is cleaned (refusing if still running).
+func (p *Pool) CleanJobs(ctx context.Context, alias, jobID string) (int, error) {
+	hc, err := p.HostConfig(alias)
+	if err != nil {
+		return 0, err
+	}
+	if hc.Tier == config.TierReadOnly {
+		return 0, fmt.Errorf("policy denied: cleaning background jobs is not allowed in %q tier", hc.Tier)
+	}
+
+	if jobID != "" {
+		if !validJobIDRe.MatchString(jobID) {
+			return 0, fmt.Errorf("invalid job_id %q", jobID)
+		}
+		jobDir, err := p.resolveJobDir(ctx, alias, jobID)
+		if err != nil {
+			return 0, err
+		}
+		var pid int
+		var exitCodePtr *int
+		err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
+			if _, statErr := sc.Stat(jobDir); statErr != nil {
+				return fmt.Errorf("job %q not found on %s", jobID, alias)
+			}
+			pid = readSFTPInt(sc, path.Join(jobDir, "pid"))
+			exitCodePtr = readSFTPIntPtr(sc, path.Join(jobDir, "exit_code"))
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		if exitCodePtr == nil && pid > 0 && p.isRemotePIDAlive(ctx, alias, pid) {
+			return 0, fmt.Errorf("cannot clean running job %q (kill it first)", jobID)
+		}
+		err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
+			return removeJobDirSFTP(sc, jobDir)
+		})
+		if err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+
+	baseDir, err := p.resolveJobBaseDir(ctx, alias)
+	if err != nil {
+		return 0, err
+	}
+
+	type candidate struct {
+		dir     string
+		pid     int
+		hasExit bool
+	}
+	var candidates []candidate
+	err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
+		infos, readErr := sc.ReadDir(baseDir)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil
+			}
+			return readErr
+		}
+		for _, info := range infos {
+			if !info.IsDir() || !validJobIDRe.MatchString(info.Name()) {
+				continue
+			}
+			jDir := path.Join(baseDir, info.Name())
+			pid := readSFTPInt(sc, path.Join(jDir, "pid"))
+			exitCodePtr := readSFTPIntPtr(sc, path.Join(jDir, "exit_code"))
+			candidates = append(candidates, candidate{
+				dir:     jDir,
+				pid:     pid,
+				hasExit: exitCodePtr != nil,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	var removable []string
+	for _, c := range candidates {
+		if !c.hasExit && c.pid > 0 && p.isRemotePIDAlive(ctx, alias, c.pid) {
+			continue
+		}
+		removable = append(removable, c.dir)
+	}
+	if len(removable) == 0 {
+		return 0, nil
+	}
+
+	cleaned := 0
+	err = p.withSFTP(ctx, alias, func(_ *config.HostConfig, sc *sftp.Client) error {
+		for _, jDir := range removable {
+			if rmErr := removeJobDirSFTP(sc, jDir); rmErr != nil {
+				return rmErr
+			}
+			cleaned++
+		}
+		return nil
+	})
+	return cleaned, err
+}
+
+func removeJobDirSFTP(sc *sftp.Client, jobDir string) error {
+	entries, err := sc.ReadDir(jobDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("readdir %q: %w", jobDir, err)
+	}
+	for _, e := range entries {
+		child := path.Join(jobDir, e.Name())
+		if e.IsDir() {
+			if err := removeJobDirSFTP(sc, child); err != nil {
+				return err
+			}
+		} else if err := sc.Remove(child); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %q: %w", child, err)
+		}
+	}
+	if err := sc.RemoveDirectory(jobDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("rmdir %q: %w", jobDir, err)
+	}
+	return nil
+}
+
+func readSFTPCmdPreview(sc *sftp.Client, filePath string) string {
+	f, err := sc.Open(filePath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return ""
+	}
+	preview := strings.TrimSpace(string(raw))
+	preview, _ = redact.Secrets(preview)
+	preview, _, _ = redact.TruncateHeadTailUTF8(preview, 256)
+	return preview
 }
 
 func (p *Pool) resolveJobBaseDir(ctx context.Context, alias string) (string, error) {

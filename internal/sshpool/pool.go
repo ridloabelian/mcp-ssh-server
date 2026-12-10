@@ -25,7 +25,7 @@ import (
 const (
 	keepaliveInterval   = 30 * time.Second
 	keepaliveMaxMissed  = 3
-	maxProxyJumpDepth   = 4
+	maxProxyJumpDepth   = 6
 	minCaptureBufferCap = 64 * 1024
 )
 
@@ -282,6 +282,8 @@ func (p *Pool) Exec(ctx context.Context, alias, command, workdir string, timeout
 
 	truncOut, outTrunc, outOmitted := redact.TruncateHeadTailUTF8(cleanOut, maxOutputBytes)
 	truncErr, errTrunc, errOmitted := redact.TruncateHeadTailUTF8(cleanErr, maxOutputBytes/2)
+	outOver, outDrop := stdoutBuf.Stats()
+	errOver, errDrop := stderrBuf.Stats()
 
 	return &ExecResult{
 		Host:          alias,
@@ -289,8 +291,8 @@ func (p *Pool) Exec(ctx context.Context, alias, command, workdir string, timeout
 		ExitCode:      exitCode,
 		Stdout:        truncOut,
 		Stderr:        truncErr,
-		Truncated:     outTrunc || errTrunc || stdoutBuf.overflow || stderrBuf.overflow,
-		OmittedBytes:  outOmitted + errOmitted + stdoutBuf.dropped + stderrBuf.dropped,
+		Truncated:     outTrunc || errTrunc || outOver || errOver,
+		OmittedBytes:  outOmitted + errOmitted + outDrop + errDrop,
 		BytesRedacted: redOut + redErr,
 		DurationMS:    time.Since(start).Milliseconds(),
 	}, nil
@@ -463,18 +465,53 @@ func (p *Pool) dialHost(ctx context.Context, hc *config.HostConfig, visited map[
 }
 
 func (p *Pool) resolveJumpClient(ctx context.Context, jumpSpec string, child *config.HostConfig, forceReconnect bool, visited map[string]bool) (*ssh.Client, error) {
-	if _, exists := p.cfg.Hosts[jumpSpec]; exists {
-		client, _, err := p.getClient(ctx, jumpSpec, forceReconnect, visited)
+	parts := strings.Split(jumpSpec, ",")
+	hops := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if t := strings.TrimSpace(part); t != "" {
+			hops = append(hops, t)
+		}
+	}
+	if len(hops) == 0 {
+		return nil, fmt.Errorf("empty proxy_jump specification")
+	}
+
+	if len(hops) == 1 {
+		hop := hops[0]
+		if _, exists := p.cfg.Hosts[hop]; exists {
+			client, _, err := p.getClient(ctx, hop, forceReconnect, visited)
+			return client, err
+		}
+		// Ad-hoc [user@]host[:port] jump specification cached inside Pool so it is reused and closed cleanly.
+		jumpCfg := parseJumpSpec(hop, child, p.cfg.Defaults)
+		jumpKey := fmt.Sprintf("__jump:%s@%s:%d|id=%s|kh=%s|insec=%t",
+			jumpCfg.User, jumpCfg.Host, jumpCfg.Port,
+			jumpCfg.IdentityFile, jumpCfg.KnownHostsFile, jumpCfg.InsecureIgnoreHost,
+		)
+		client, _, err := p.getClientWithConfig(ctx, jumpKey, jumpCfg, forceReconnect, visited)
 		return client, err
 	}
 
-	// Ad-hoc [user@]host[:port] jump specification cached inside Pool so it is reused and closed cleanly.
-	jumpCfg := parseJumpSpec(jumpSpec, child, p.cfg.Defaults)
-	jumpKey := fmt.Sprintf("__jump:%s@%s:%d|id=%s|kh=%s|insec=%t",
-		jumpCfg.User, jumpCfg.Host, jumpCfg.Port,
-		jumpCfg.IdentityFile, jumpCfg.KnownHostsFile, jumpCfg.InsecureIgnoreHost,
+	prefix := strings.Join(hops[:len(hops)-1], ",")
+	lastHop := hops[len(hops)-1]
+	var lastCfg *config.HostConfig
+	if existing, exists := p.cfg.Hosts[lastHop]; exists {
+		cp := *existing
+		if cp.ProxyJump == "" {
+			cp.ProxyJump = prefix
+		} else {
+			cp.ProxyJump = prefix + "," + cp.ProxyJump
+		}
+		lastCfg = &cp
+	} else {
+		lastCfg = parseJumpSpec(lastHop, child, p.cfg.Defaults)
+		lastCfg.ProxyJump = prefix
+	}
+	jumpKey := fmt.Sprintf("__jump_chain:%s@%s:%d|via=%s|id=%s|kh=%s|insec=%t",
+		lastCfg.User, lastCfg.Host, lastCfg.Port, lastCfg.ProxyJump,
+		lastCfg.IdentityFile, lastCfg.KnownHostsFile, lastCfg.InsecureIgnoreHost,
 	)
-	client, _, err := p.getClientWithConfig(ctx, jumpKey, jumpCfg, forceReconnect, visited)
+	client, _, err := p.getClientWithConfig(ctx, jumpKey, lastCfg, forceReconnect, visited)
 	return client, err
 }
 
@@ -506,6 +543,9 @@ func parseJumpSpec(spec string, child *config.HostConfig, def config.DefaultsCon
 }
 
 func handshakeSSH(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+	if cfg.Timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(cfg.Timeout))
+	}
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -520,6 +560,7 @@ func handshakeSSH(ctx context.Context, conn net.Conn, addr string, cfg *ssh.Clie
 		_ = conn.Close()
 		return nil, fmt.Errorf("ssh handshake %s: %w", addr, err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return ssh.NewClient(c, chans, reqs), nil
 }
 
@@ -555,8 +596,8 @@ func buildAuthMethods(hc *config.HostConfig) ([]ssh.AuthMethod, func(), error) {
 		seenKeys[path] = true
 		keyBytes, err := os.ReadFile(path)
 		if err != nil {
-			if required && errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("identity_file %q not found", path)
+			if required {
+				return fmt.Errorf("read identity_file %q: %w", path, err)
 			}
 			return nil
 		}
@@ -662,6 +703,7 @@ func keepaliveLoop(entry *hostEntry, client *ssh.Client, stop <-chan struct{}) {
 }
 
 type limitedBuffer struct {
+	mu       sync.Mutex
 	buf      bytes.Buffer
 	max      int
 	overflow bool
@@ -669,6 +711,8 @@ type limitedBuffer struct {
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.max <= 0 {
 		return b.buf.Write(p)
 	}
@@ -690,7 +734,15 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func (b *limitedBuffer) Stats() (bool, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.overflow, b.dropped
 }
 
 // shellQuote single-quotes s safely for POSIX shells.

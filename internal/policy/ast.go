@@ -256,19 +256,41 @@ func validateCallExpr(call *syntax.CallExpr, tier config.Tier, allowedPaths, den
 		return err
 	}
 
+	if tier == config.TierReadOnly {
+		return validateReadOnlyCall(base, args, argsStatic, argsUnquotedGlob, deniedPaths)
+	}
+
+	uBase, uArgs, uArgsStatic, uStatic, err := unwrapCommand(base, args, argsStatic)
+	if err != nil {
+		return err
+	}
+	if uStatic {
+		if err := checkCatastrophic(uBase, uArgs); err != nil {
+			return err
+		}
+		if uBase == "xargs" {
+			if _, xBase, xArgs, xStatic, xIsStatic, xErr := parseXargsTarget(uArgs, uArgsStatic); xErr == nil && xIsStatic && xBase != "" {
+				if xuBase, xuArgs, _, xuStatic, xuErr := unwrapCommand(xBase, xArgs, xStatic); xuErr == nil && xuStatic {
+					if err := checkCatastrophic(xuBase, xuArgs); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
 	if tier == config.TierDev {
 		return nil
 	}
 
-	if tier == config.TierOps {
-		return validateOpsCall(base, args, argsStatic, allowedPaths, deniedPaths, depth)
+	if !uStatic || uBase == "" {
+		return fmt.Errorf("dynamic command name is not allowed in %s tier", tier)
 	}
-
-	return validateReadOnlyCall(base, args, argsStatic, argsUnquotedGlob, deniedPaths)
+	return validateOpsCall(uBase, uArgs, uArgsStatic, allowedPaths, deniedPaths, depth)
 }
 
 func checkCatastrophic(base string, args []string) error {
-	if base == "mkfs" || strings.HasPrefix(base, "mkfs.") {
+	if base == "mkfs" || strings.HasPrefix(base, "mkfs.") || base == "wipefs" {
 		return fmt.Errorf("command %q is blocked by catastrophic guard", base)
 	}
 	if base == "dd" {
@@ -293,6 +315,137 @@ func checkCatastrophic(base string, args []string) error {
 		}
 	}
 	return nil
+}
+
+func isWrapperCommand(base string) bool {
+	switch base {
+	case "sudo", "env", "nohup", "command", "exec", "time", "builtin", "nice", "ionice", "stdbuf", "timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func isEnvAssignmentArg(a string) bool {
+	eq := strings.IndexByte(a, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := a[:eq]
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func unwrapCommand(base string, args []string, argsStatic []bool) (string, []string, []bool, bool, error) {
+	curBase := base
+	curArgs := args
+	curStatic := argsStatic
+
+	const maxWrapperDepth = 8
+	for step := 0; step < maxWrapperDepth; step++ {
+		if !isWrapperCommand(curBase) {
+			return curBase, curArgs, curStatic, true, nil
+		}
+		idx, found := findWrappedCommandIndex(curBase, curArgs)
+		if !found {
+			return curBase, curArgs, curStatic, true, nil
+		}
+		if !curStatic[idx] || curArgs[idx] == "" {
+			return "", nil, nil, false, nil
+		}
+		curBase = path.Base(curArgs[idx])
+		curArgs = curArgs[idx+1:]
+		curStatic = curStatic[idx+1:]
+	}
+	if isWrapperCommand(curBase) {
+		return "", nil, nil, false, fmt.Errorf("wrapper command depth exceeded")
+	}
+	return curBase, curArgs, curStatic, true, nil
+}
+
+func findWrappedCommandIndex(base string, args []string) (int, bool) {
+	endOfOpts := false
+	seenDuration := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !endOfOpts {
+			if a == "--" {
+				endOfOpts = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				if skipNext := wrapperFlagConsumesNext(base, a); skipNext {
+					i++
+				}
+				continue
+			}
+		}
+
+		switch base {
+		case "sudo", "env":
+			if isEnvAssignmentArg(a) {
+				continue
+			}
+		case "timeout":
+			if !seenDuration {
+				seenDuration = true
+				continue
+			}
+		}
+		return i, true
+	}
+	return 0, false
+}
+
+func wrapperFlagConsumesNext(base, arg string) bool {
+	if strings.Contains(arg, "=") {
+		return false
+	}
+	switch base {
+	case "sudo":
+		switch arg {
+		case "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T",
+			"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user", "--command-timeout":
+			return true
+		}
+	case "env":
+		switch arg {
+		case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+			return true
+		}
+	case "exec":
+		if arg == "-a" {
+			return true
+		}
+	case "nice":
+		if arg == "-n" || arg == "--adjustment" {
+			return true
+		}
+	case "ionice":
+		if arg == "-c" || arg == "--class" || arg == "-n" || arg == "--classdata" || arg == "-p" || arg == "-P" || arg == "-u" {
+			return true
+		}
+	case "stdbuf":
+		if arg == "-i" || arg == "-o" || arg == "-e" || arg == "--input" || arg == "--output" || arg == "--error" {
+			return true
+		}
+	case "timeout":
+		if arg == "-k" || arg == "--kill-after" || arg == "-s" || arg == "--signal" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateOpsCall(base string, args []string, argsStatic []bool, allowedPaths, deniedPaths []string, depth int) error {
@@ -324,6 +477,53 @@ func validateOpsCall(base string, args []string, argsStatic []bool, allowedPaths
 				return evaluateCommandDepth(args[i+1], config.TierOps, allowedPaths, deniedPaths, depth+1)
 			}
 		}
+	case "eval":
+		for _, isStatic := range argsStatic {
+			if !isStatic {
+				return fmt.Errorf("dynamic eval is blocked in ops tier")
+			}
+		}
+		evalArgs := args
+		if len(evalArgs) > 0 && evalArgs[0] == "--" {
+			evalArgs = evalArgs[1:]
+		}
+		joined := strings.TrimSpace(strings.Join(evalArgs, " "))
+		if joined != "" {
+			return evaluateCommandDepth(joined, config.TierOps, allowedPaths, deniedPaths, depth+1)
+		}
+		return nil
+	case "xargs":
+		hasTarget, xBase, xArgs, xStatic, xIsStatic, err := parseXargsTarget(args, argsStatic)
+		if err != nil {
+			return err
+		}
+		if hasTarget {
+			if !xIsStatic || xBase == "" {
+				return fmt.Errorf("dynamic command in xargs is blocked in ops tier")
+			}
+			uBase, uArgs, uArgsStatic, uStatic, uErr := unwrapCommand(xBase, xArgs, xStatic)
+			if uErr != nil {
+				return uErr
+			}
+			if !uStatic || uBase == "" {
+				return fmt.Errorf("dynamic command in xargs is blocked in ops tier")
+			}
+			if err := checkCatastrophic(uBase, uArgs); err != nil {
+				return err
+			}
+			return validateOpsCall(uBase, uArgs, uArgsStatic, allowedPaths, deniedPaths, depth)
+		}
+		return nil
+	case "systemctl":
+		sub := firstPositional(args, map[string]bool{
+			"-H": true, "--host": true, "-M": true, "--machine": true,
+			"-t": true, "--type": true, "-p": true, "--property": true,
+			"-n": true, "--lines": true, "--root": true,
+		})
+		switch sub {
+		case "reboot", "poweroff", "halt", "kexec", "suspend", "hibernate", "hybrid-sleep", "emergency", "rescue":
+			return fmt.Errorf("systemctl %s is blocked in ops tier", sub)
+		}
 	case "iptables", "ip6tables":
 		for _, a := range args {
 			if a == "-F" || a == "--flush" || a == "-X" || a == "--delete-chain" {
@@ -337,11 +537,9 @@ func validateOpsCall(base string, args []string, argsStatic []bool, allowedPaths
 			}
 		}
 	case "chmod", "chown":
-		for _, a := range args {
-			if !strings.HasPrefix(a, "-") && path.Clean(a) == "/" {
-				return fmt.Errorf("%s targeting / is blocked in ops tier", base)
-			}
-		}
+		return validateChmodChownOps(base, args, argsStatic, allowedPaths, deniedPaths)
+	case "sed":
+		return validateSedOps(args, argsStatic, allowedPaths, deniedPaths)
 	}
 
 	// Enforce deniedPaths on arguments.
@@ -361,6 +559,256 @@ func validateOpsCall(base string, args []string, argsStatic []bool, allowedPaths
 		}
 	}
 	return nil
+}
+
+func parseXargsTarget(args []string, argsStatic []bool) (hasTarget bool, targetBase string, targetArgs []string, targetStatic []bool, targetIsStatic bool, err error) {
+	longValFlags := map[string]bool{
+		"--replace": true, "--max-lines": true, "--max-args": true,
+		"--max-procs": true, "--max-chars": true, "--delimiter": true,
+		"--eof": true, "--arg-file": true,
+	}
+	shortValChars := "ILnPsdEa"
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				if !argsStatic[i+1] {
+					return true, "", nil, nil, false, nil
+				}
+				return true, path.Base(args[i+1]), args[i+2:], argsStatic[i+2:], true, nil
+			}
+			return false, "", nil, nil, true, nil
+		}
+		if strings.HasPrefix(a, "--") {
+			if !strings.Contains(a, "=") && longValFlags[a] {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if strings.ContainsRune(shortValChars, rune(a[1])) && len(a) == 2 {
+				i++
+			}
+			continue
+		}
+		if !argsStatic[i] {
+			return true, "", nil, nil, false, nil
+		}
+		return true, path.Base(a), args[i+1:], argsStatic[i+1:], true, nil
+	}
+	return false, "", nil, nil, true, nil
+}
+
+func validateChmodChownOps(base string, args []string, argsStatic []bool, allowedPaths, deniedPaths []string) error {
+	sawSpec := false
+	endOfOpts := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !endOfOpts && a == "--" {
+			endOfOpts = true
+			continue
+		}
+		if !endOfOpts && strings.HasPrefix(a, "--") {
+			if a == "--reference" && i+1 < len(args) {
+				sawSpec = true
+				i++
+				if argsStatic[i] {
+					if err := CheckPath(args[i], config.TierOps, allowedPaths, deniedPaths, false); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "--reference=") {
+				sawSpec = true
+				ref := strings.TrimPrefix(a, "--reference=")
+				if argsStatic[i] {
+					if err := CheckPath(ref, config.TierOps, allowedPaths, deniedPaths, false); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if a == "--from" && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if !endOfOpts && strings.HasPrefix(a, "-") && len(a) > 1 {
+			if base == "chmod" && isChmodModeRemovalFlag(a) {
+				sawSpec = true
+				continue
+			}
+			continue
+		}
+
+		if !argsStatic[i] {
+			if !sawSpec {
+				sawSpec = true
+			}
+			continue
+		}
+
+		if !sawSpec {
+			sawSpec = true
+			if !looksLikePath(a) {
+				continue
+			}
+		}
+
+		if path.Clean(a) == "/" {
+			return fmt.Errorf("%s targeting / is blocked in ops tier", base)
+		}
+		if err := checkArgPathCandidate(a, config.TierOps, allowedPaths, deniedPaths, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isChmodModeRemovalFlag(a string) bool {
+	// Standard chmod non-mode flags only use R, f, v, c (or --*). Mode flags include r, w, x, X, s, t, u, g, o, a, digits.
+	for _, ch := range a[1:] {
+		switch ch {
+		case 'R', 'f', 'v', 'c':
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func validateSedOps(args []string, argsStatic []bool, allowedPaths, deniedPaths []string) error {
+	inPlace, scriptFiles, targetFiles := parseSedArgs(args, argsStatic)
+	for _, sf := range scriptFiles {
+		if err := checkArgPathCandidate(sf, config.TierOps, allowedPaths, deniedPaths, false); err != nil {
+			return err
+		}
+	}
+	for _, tf := range targetFiles {
+		if err := checkArgPathCandidate(tf, config.TierOps, allowedPaths, deniedPaths, inPlace); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseSedArgs(args []string, argsStatic []bool) (inPlace bool, scriptFiles []string, targetFiles []string) {
+	hasExprOrFile := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-e" || a == "--expression" || strings.HasPrefix(a, "--expression=") ||
+			a == "-f" || a == "--file" || strings.HasPrefix(a, "--file=") {
+			hasExprOrFile = true
+			break
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+			cluster := a[1:]
+			for k := 0; k < len(cluster); k++ {
+				if cluster[k] == 'i' || cluster[k] == 'l' {
+					break
+				}
+				if cluster[k] == 'e' || cluster[k] == 'f' {
+					hasExprOrFile = true
+					break
+				}
+			}
+			if hasExprOrFile {
+				break
+			}
+		}
+	}
+
+	scriptConsumed := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			for j := i + 1; j < len(args); j++ {
+				if !argsStatic[j] {
+					continue
+				}
+				if !hasExprOrFile && !scriptConsumed {
+					scriptConsumed = true
+					continue
+				}
+				targetFiles = append(targetFiles, args[j])
+			}
+			break
+		}
+		if a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			inPlace = true
+			continue
+		}
+		if a == "--expression" {
+			if i+1 < len(args) {
+				i++
+			}
+			scriptConsumed = true
+			continue
+		}
+		if strings.HasPrefix(a, "--expression=") {
+			scriptConsumed = true
+			continue
+		}
+		if a == "--file" {
+			if i+1 < len(args) {
+				i++
+				if argsStatic[i] {
+					scriptFiles = append(scriptFiles, args[i])
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--file=") {
+			if argsStatic[i] {
+				scriptFiles = append(scriptFiles, strings.TrimPrefix(a, "--file="))
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+			cluster := a[1:]
+			for k := 0; k < len(cluster); k++ {
+				switch cluster[k] {
+				case 'i':
+					inPlace = true
+					k = len(cluster)
+				case 'e':
+					if k+1 == len(cluster) && i+1 < len(args) {
+						i++
+					}
+					scriptConsumed = true
+					k = len(cluster)
+				case 'f':
+					if k+1 < len(cluster) {
+						if argsStatic[i] {
+							scriptFiles = append(scriptFiles, cluster[k+1:])
+						}
+					} else if i+1 < len(args) {
+						i++
+						if argsStatic[i] {
+							scriptFiles = append(scriptFiles, args[i])
+						}
+					}
+					k = len(cluster)
+				case 'l':
+					k = len(cluster)
+				}
+			}
+			continue
+		}
+		if !hasExprOrFile && !scriptConsumed {
+			scriptConsumed = true
+			continue
+		}
+		if argsStatic[i] {
+			targetFiles = append(targetFiles, a)
+		}
+	}
+	return inPlace, scriptFiles, targetFiles
 }
 
 func isMutatingFileCommand(base string) bool {
@@ -409,7 +857,7 @@ func validateReadOnlyCall(base string, args []string, argsStatic []bool, argsUnq
 	case "service":
 		return validateServiceReadOnly(args)
 	case "docker", "podman":
-		return validateContainerReadOnly(base, args)
+		return validateContainerReadOnly(base, args, deniedPaths)
 	case "kubectl":
 		return validateKubectlReadOnly(args)
 	case "pm2":
@@ -441,6 +889,11 @@ func checkArgPathCandidate(arg string, tier config.Tier, allowedPaths, deniedPat
 			if looksLikePath(val) {
 				return CheckPath(val, tier, allowedPaths, deniedPaths, isWrite)
 			}
+		} else if !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			rest := arg[2:]
+			if looksLikePath(rest) {
+				return CheckPath(rest, tier, allowedPaths, deniedPaths, isWrite)
+			}
 		}
 		return nil
 	}
@@ -464,8 +917,9 @@ func looksLikePath(s string) bool {
 }
 
 var (
-	awkSystemRe  = regexp.MustCompile(`(?i)\bsystem\s*\(`)
-	awkGetlineRe = regexp.MustCompile(`(?i)\bgetline\b`)
+	awkSystemRe    = regexp.MustCompile(`(?i)\bsystem\s*\(`)
+	awkGetlineRe   = regexp.MustCompile(`(?i)\bgetline\b`)
+	awkDirectiveRe = regexp.MustCompile(`(?i)@(?:include|load)\b`)
 )
 
 func validateSedReadOnly(args []string) error {
@@ -475,7 +929,7 @@ func validateSedReadOnly(args []string) error {
 		if a == "--" {
 			break
 		}
-		if a == "-e" || strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "--expression=") {
+		if a == "-e" || a == "--expression" || strings.HasPrefix(a, "-e") || strings.HasPrefix(a, "--expression=") {
 			hasExprFlag = true
 			break
 		}
@@ -503,6 +957,17 @@ func validateSedReadOnly(args []string) error {
 		}
 		if a == "--file" || strings.HasPrefix(a, "--file=") {
 			return fmt.Errorf("sed script file flag (%s) is not allowed in readonly tier", a)
+		}
+		if a == "--expression" {
+			if i+1 >= len(args) {
+				return fmt.Errorf("sed --expression missing script argument")
+			}
+			i++
+			if hasDangerousSedCmd(args[i]) {
+				return fmt.Errorf("sed write/execute script is not allowed in readonly tier")
+			}
+			scriptChecked = true
+			continue
 		}
 		if strings.HasPrefix(a, "--expression=") {
 			if hasDangerousSedCmd(strings.TrimPrefix(a, "--expression=")) {
@@ -577,11 +1042,19 @@ func hasDangerousSedCmd(script string) bool {
 			break
 		}
 		cmdChar := script[i]
-		if cmdChar == 'w' || cmdChar == 'W' || cmdChar == 'e' || cmdChar == 'E' {
+		if cmdChar == 'w' || cmdChar == 'W' || cmdChar == 'e' || cmdChar == 'E' || cmdChar == 'r' || cmdChar == 'R' {
 			return true
 		}
-		if cmdChar == 's' || cmdChar == 'y' {
-			i = skipSedDelimited(script, i+1, cmdChar == 's')
+		if cmdChar == 's' {
+			nextIdx, dangerous := inspectSedSubst(script, i+1)
+			if dangerous {
+				return true
+			}
+			i = nextIdx
+			continue
+		}
+		if cmdChar == 'y' {
+			i = skipSedDelimited(script, i+1, false)
 			continue
 		}
 		// Advance to next separator.
@@ -601,16 +1074,39 @@ func skipSedAddresses(script string, i int) int {
 		}
 		if ch == '/' {
 			i = skipUntilUnescaped(script, i+1, '/')
+			for i < len(script) && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
 			continue
 		}
 		if ch == '\\' && i+1 < len(script) && script[i+1] != '\n' {
 			delim := script[i+1]
 			i = skipUntilUnescaped(script, i+2, delim)
+			for i < len(script) && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
 			continue
 		}
 		break
 	}
 	return i
+}
+
+func inspectSedSubst(s string, i int) (int, bool) {
+	if i >= len(s) || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' {
+		return i, false
+	}
+	delim := s[i]
+	i = skipUntilUnescaped(s, i+1, delim) // pattern
+	i = skipUntilUnescaped(s, i, delim)   // replacement
+	for i < len(s) && s[i] != ';' && s[i] != '\n' && s[i] != '}' && s[i] != '#' {
+		ch := s[i]
+		if ch == 'e' || ch == 'E' || ch == 'w' || ch == 'W' {
+			return i, true
+		}
+		i++
+	}
+	return i, false
 }
 
 func skipUntilUnescaped(s string, i int, delim byte) int {
@@ -697,32 +1193,71 @@ func hasDangerousSedSubstFlag(script string) bool {
 	return false
 }
 
+func isDangerousAwkScript(s string) bool {
+	return awkSystemRe.MatchString(s) ||
+		awkGetlineRe.MatchString(s) ||
+		awkDirectiveRe.MatchString(s) ||
+		strings.Contains(s, ">") ||
+		strings.Contains(s, "|")
+}
+
 func validateAwkReadOnly(args []string) error {
+	endOfFlags := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
-			break
-		}
-		if a == "-v" {
-			i++
-			continue
-		}
-		if a == "--include" || strings.HasPrefix(a, "--include=") ||
-			a == "--file" || strings.HasPrefix(a, "--file=") ||
-			a == "--load" || strings.HasPrefix(a, "--load=") ||
-			a == "--exec" || strings.HasPrefix(a, "--exec=") {
-			return fmt.Errorf("awk flag %q is not allowed in readonly tier", a)
-		}
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && !strings.HasPrefix(a, "-F") && !strings.HasPrefix(a, "-v") {
-			for _, ch := range a[1:] {
-				switch ch {
-				case 'i', 'f', 'l', 'E':
-					return fmt.Errorf("awk flag %q is not allowed in readonly tier", a)
+		if !endOfFlags {
+			if a == "--" {
+				endOfFlags = true
+				continue
+			}
+			if a == "-v" || a == "-F" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-v") || strings.HasPrefix(a, "-F") {
+				continue
+			}
+			if a == "--include" || strings.HasPrefix(a, "--include=") ||
+				a == "--file" || strings.HasPrefix(a, "--file=") ||
+				a == "--load" || strings.HasPrefix(a, "--load=") ||
+				a == "--exec" || strings.HasPrefix(a, "--exec=") {
+				return fmt.Errorf("awk flag %q is not allowed in readonly tier", a)
+			}
+			if strings.HasPrefix(a, "--source=") {
+				if isDangerousAwkScript(strings.TrimPrefix(a, "--source=")) {
+					return fmt.Errorf("awk script contains disallowed side-effect operator in readonly tier")
 				}
+				continue
+			}
+			if a == "--source" || a == "-e" {
+				if i+1 < len(args) {
+					i++
+					if isDangerousAwkScript(args[i]) {
+						return fmt.Errorf("awk script contains disallowed side-effect operator in readonly tier")
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-e") && len(a) > 2 {
+				if isDangerousAwkScript(a[2:]) {
+					return fmt.Errorf("awk script contains disallowed side-effect operator in readonly tier")
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+				for _, ch := range a[1:] {
+					switch ch {
+					case 'i', 'f', 'l', 'E':
+						return fmt.Errorf("awk flag %q is not allowed in readonly tier", a)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
 			}
 		}
-		if awkSystemRe.MatchString(a) || awkGetlineRe.MatchString(a) ||
-			strings.Contains(a, ">") || strings.Contains(a, "|") {
+		if isDangerousAwkScript(a) {
 			return fmt.Errorf("awk script contains disallowed side-effect operator in readonly tier")
 		}
 	}
@@ -794,7 +1329,7 @@ func validateServiceReadOnly(args []string) error {
 	return fmt.Errorf("only 'service --status-all' or 'service <unit> status' is allowed in readonly tier")
 }
 
-func validateContainerReadOnly(cmd string, args []string) error {
+func validateContainerReadOnly(cmd string, args []string, deniedPaths []string) error {
 	single := map[string]bool{
 		"ps": true, "images": true, "inspect": true, "logs": true,
 		"stats": true, "top": true, "version": true, "info": true,
@@ -806,17 +1341,89 @@ func validateContainerReadOnly(cmd string, args []string) error {
 		"container": {"ls": true, "logs": true, "inspect": true, "top": true, "stats": true},
 		"image":     {"ls": true, "inspect": true, "history": true},
 	}
-	pos := allPositionals(args, map[string]bool{"-H": true, "--host": true, "-c": true, "--context": true, "--log-level": true})
+	globalFlags := map[string]bool{"-H": true, "--host": true, "-c": true, "--context": true, "--log-level": true}
+	pos := allPositionals(args, globalFlags)
 	if len(pos) == 0 {
 		return fmt.Errorf("%s subcommand is required in readonly tier", cmd)
 	}
 	if single[pos[0]] {
 		return nil
 	}
+	if pos[0] == "compose" {
+		return validateContainerComposeReadOnly(cmd, args, globalFlags, twoWord["compose"], deniedPaths)
+	}
 	if subMap, ok := twoWord[pos[0]]; ok && len(pos) >= 2 && subMap[pos[1]] {
 		return nil
 	}
 	return fmt.Errorf("%s subcommand %q is not allowed in readonly tier", cmd, strings.Join(pos, " "))
+}
+
+func validateContainerComposeReadOnly(cmd string, args []string, globalFlags, allowedSub map[string]bool, deniedPaths []string) error {
+	composeFlags := map[string]bool{
+		"-f": true, "--file": true, "-p": true, "--project-name": true,
+		"--env-file": true, "--project-directory": true, "--profile": true,
+		"--ansi": true, "--progress": true,
+	}
+	composeIdx := -1
+	skipNext := false
+	for i, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if a == "--" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && globalFlags[a] {
+				skipNext = true
+			}
+			continue
+		}
+		if a == "compose" {
+			composeIdx = i
+		}
+		break
+	}
+	if composeIdx < 0 {
+		return fmt.Errorf("%s compose subcommand is required in readonly tier", cmd)
+	}
+
+	subArgs := args[composeIdx+1:]
+	for i := 0; i < len(subArgs); i++ {
+		a := subArgs[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case (a == "-f" || a == "--file" || a == "--env-file") && i+1 < len(subArgs):
+			if err := CheckPath(subArgs[i+1], config.TierReadOnly, nil, deniedPaths, false); err != nil {
+				return err
+			}
+			i++
+		case strings.HasPrefix(a, "--file="):
+			if err := CheckPath(strings.TrimPrefix(a, "--file="), config.TierReadOnly, nil, deniedPaths, false); err != nil {
+				return err
+			}
+		case strings.HasPrefix(a, "--env-file="):
+			if err := CheckPath(strings.TrimPrefix(a, "--env-file="), config.TierReadOnly, nil, deniedPaths, false); err != nil {
+				return err
+			}
+		case strings.HasPrefix(a, "-f") && len(a) > 2:
+			if err := CheckPath(a[2:], config.TierReadOnly, nil, deniedPaths, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	subPos := allPositionals(subArgs, composeFlags)
+	if len(subPos) == 0 {
+		return fmt.Errorf("%s compose subcommand is required in readonly tier", cmd)
+	}
+	if !allowedSub[subPos[0]] {
+		return fmt.Errorf("%s subcommand %q is not allowed in readonly tier", cmd, "compose "+strings.Join(subPos, " "))
+	}
+	return nil
 }
 
 func validateKubectlReadOnly(args []string) error {
@@ -861,11 +1468,13 @@ func validateGitReadOnly(args []string, deniedPaths []string) error {
 		return fmt.Errorf("git subcommand is required in readonly tier")
 	}
 	sub := pos[0]
+	subIdx := -1
 	beforeSub := true
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if beforeSub && a == sub {
 			beforeSub = false
+			subIdx = i
 		}
 		if beforeSub {
 			if a == "-c" || strings.HasPrefix(a, "-c") {
@@ -895,6 +1504,14 @@ func validateGitReadOnly(args []string, deniedPaths []string) error {
 			i++
 			continue
 		}
+		if !strings.HasPrefix(a, "-") && strings.Contains(a, ":") {
+			afterColon := a[strings.LastIndexByte(a, ':')+1:]
+			if looksLikePath(afterColon) {
+				if err := CheckPath(afterColon, config.TierReadOnly, nil, deniedPaths, false); err != nil {
+					return err
+				}
+			}
+		}
 		if err := checkArgPathCandidate(a, config.TierReadOnly, nil, deniedPaths, false); err != nil {
 			return err
 		}
@@ -908,10 +1525,23 @@ func validateGitReadOnly(args []string, deniedPaths []string) error {
 		}
 		return fmt.Errorf("git remote subcommand %q is not allowed in readonly tier", pos[1])
 	case "branch":
+		hasList := false
 		for _, a := range args {
 			switch a {
 			case "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "--set-upstream-to", "--unset-upstream", "-f", "--force":
 				return fmt.Errorf("git branch mutation flag %q is not allowed in readonly tier", a)
+			case "-l", "--list":
+				hasList = true
+			}
+		}
+		if subIdx >= 0 {
+			branchPos := allPositionals(args[subIdx+1:], map[string]bool{
+				"--contains": true, "--no-contains": true, "--merged": true,
+				"--no-merged": true, "--points-at": true, "--format": true,
+				"--sort": true, "--column": true, "--abbrev": true, "--color": true,
+			})
+			if len(branchPos) > 0 && !hasList {
+				return fmt.Errorf("git branch creation/modification is not allowed in readonly tier")
 			}
 		}
 		return nil

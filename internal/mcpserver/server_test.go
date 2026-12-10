@@ -447,6 +447,123 @@ func TestMCPInMemoryToolsEndToEnd(t *testing.T) {
 	if err != nil || jk.IsError {
 		t.Fatalf("job_manage kill failed: err=%v res=%+v", err, jk)
 	}
+
+	// job_manage clean removes finished/killed job
+	jc, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "job_manage",
+		Arguments: map[string]any{"host": "ops-node", "action": "clean", "job_id": startOut.Job.JobID},
+	})
+	if err != nil || jc.IsError {
+		t.Fatalf("job_manage clean failed: err=%v res=%+v", err, jc)
+	}
+	jcb, _ := json.Marshal(jc.StructuredContent)
+	if !strings.Contains(string(jcb), `"cleaned":1`) {
+		t.Fatalf("expected cleaned=1, got %s", string(jcb))
+	}
+
+	// 8. tail_logs blocks symlink pointing to .env, rejects invalid since, handles grep no-match cleanly
+	envTarget := filepath.Join(workDir, ".env")
+	_ = os.WriteFile(envTarget, []byte("SECRET=123\n"), 0o600)
+	envLink := filepath.Join(workDir, "app-sym.log")
+	if err := os.Symlink(envTarget, envLink); err != nil {
+		t.Fatal(err)
+	}
+	tlSymDeny, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "tail_logs",
+		Arguments: map[string]any{
+			"host":   "ops-node",
+			"source": "file",
+			"target": envLink,
+			"lines":  10,
+		},
+	})
+	if err != nil || !tlSymDeny.IsError {
+		t.Fatalf("tail_logs must deny symlink to .env: err=%v res=%+v", err, tlSymDeny)
+	}
+	tlBadSince, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "tail_logs",
+		Arguments: map[string]any{
+			"host":   "ops-node",
+			"source": "journald",
+			"since":  "15m; id",
+		},
+	})
+	if err != nil || !tlBadSince.IsError {
+		t.Fatalf("tail_logs must reject invalid since: err=%v res=%+v", err, tlBadSince)
+	}
+	tlNoMatch, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "tail_logs",
+		Arguments: map[string]any{
+			"host":   "ops-node",
+			"source": "file",
+			"target": cfgFile,
+			"grep":   "definitely-not-present-xyz",
+		},
+	})
+	if err != nil || tlNoMatch.IsError {
+		t.Fatalf("tail_logs grep with no matches should succeed: err=%v res=%+v", err, tlNoMatch)
+	}
+
+	// 9. write_file rejects special mode bits > 0777
+	wfModeDeny, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "write_file",
+		Arguments: map[string]any{
+			"host":    "ops-node",
+			"path":    filepath.Join(workDir, "suid.sh"),
+			"content": "#!/bin/sh\n",
+			"mode":    "4755",
+		},
+	})
+	if err != nil || !wfModeDeny.IsError {
+		t.Fatalf("write_file must reject mode 4755: err=%v res=%+v", err, wfModeDeny)
+	}
+
+	// 10. fleet_exec with workdir
+	fw, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "fleet_exec",
+		Arguments: map[string]any{"command": "pwd", "hosts": []string{"ops-node"}, "workdir": workDir},
+	})
+	if err != nil || fw.IsError {
+		t.Fatalf("fleet_exec with workdir failed: err=%v res=%+v", err, fw)
+	}
+	fwb, _ := json.Marshal(fw.StructuredContent)
+	if !strings.Contains(string(fwb), workDir) {
+		t.Fatalf("expected workdir %q in fleet_exec output, got %s", workDir, string(fwb))
+	}
+
+	// 11. MCP Resources & Resource Templates
+	resList, err := cs.ListResources(ctx, nil)
+	if err != nil || len(resList.Resources) == 0 {
+		t.Fatalf("ListResources failed: err=%v res=%+v", err, resList)
+	}
+	tmplList, err := cs.ListResourceTemplates(ctx, nil)
+	if err != nil || len(tmplList.ResourceTemplates) == 0 {
+		t.Fatalf("ListResourceTemplates failed: err=%v res=%+v", err, tmplList)
+	}
+	allHostsRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "ssh://hosts"})
+	if err != nil || len(allHostsRes.Contents) == 0 || !strings.Contains(allHostsRes.Contents[0].Text, `"ops-node"`) {
+		t.Fatalf("ReadResource ssh://hosts failed: err=%v res=%+v", err, allHostsRes)
+	}
+	opsPolicyRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "ssh://hosts/ops-node"})
+	if err != nil || len(opsPolicyRes.Contents) == 0 || !strings.Contains(opsPolicyRes.Contents[0].Text, `"allowed_paths"`) {
+		t.Fatalf("ReadResource ssh://hosts/ops-node failed: err=%v res=%+v", err, opsPolicyRes)
+	}
+	if _, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "ssh://hosts/missing-host"}); err == nil {
+		t.Fatalf("ReadResource ssh://hosts/missing-host must return error")
+	}
+
+	// 12. MCP Prompts
+	promptList, err := cs.ListPrompts(ctx, nil)
+	if err != nil || len(promptList.Prompts) < 3 {
+		t.Fatalf("ListPrompts failed: err=%v res=%+v", err, promptList)
+	}
+	triagePrompt, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "triage_host",
+		Arguments: map[string]string{"host": "ro-node", "symptom": "high CPU"},
+	})
+	if err != nil || len(triagePrompt.Messages) == 0 {
+		t.Fatalf("GetPrompt triage_host failed: err=%v res=%+v", err, triagePrompt)
+	}
 }
 
 func TestStreamableHTTPAuthAndToolCall(t *testing.T) {
@@ -527,5 +644,29 @@ func TestStreamableHTTPAuthAndToolCall(t *testing.T) {
 		AllowNoAuth: true,
 	}); err == nil {
 		t.Fatalf("expected error allowing no auth on 0.0.0.0")
+	}
+
+	// 6. Sanitize invalid X-Request-Id and preserve valid X-Request-Id
+	validReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	validReq.Header.Set("X-Request-Id", "req-abc_123.ok")
+	validResp, err := http.DefaultClient.Do(validReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = validResp.Body.Close()
+	if got := validResp.Header.Get("X-Request-Id"); got != "req-abc_123.ok" {
+		t.Fatalf("expected valid X-Request-Id preserved, got %q", got)
+	}
+
+	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	badReq.Header.Set("X-Request-Id", "bad id with spaces and $chars!")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	gotBad := badResp.Header.Get("X-Request-Id")
+	if gotBad == "" || gotBad == "bad id with spaces and $chars!" || len(gotBad) != 16 {
+		t.Fatalf("expected invalid X-Request-Id replaced with 16-char hex ID, got %q", gotBad)
 	}
 }

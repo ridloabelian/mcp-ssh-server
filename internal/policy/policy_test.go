@@ -34,6 +34,10 @@ func TestEvaluateCommandReadOnly(t *testing.T) {
 		"rg 'foo.*' /var/log/app.log",
 		"find /var/log -maxdepth 2 -name '*.log'",
 		"mount -l",
+		"docker compose -f /srv/app/docker-compose.yml logs --tail 20",
+		"git branch -a",
+		"git branch --list 'release/*'",
+		"git branch --contains HEAD",
 	}
 
 	for _, cmd := range allowed {
@@ -61,10 +65,19 @@ func TestEvaluateCommandReadOnly(t *testing.T) {
 		"sed --file=/tmp/s.sed /etc/hosts",
 		"sed -n '/root/w /tmp/leak' /etc/passwd",
 		"sed 's/a/b/e' /etc/hosts",
+		"sed '1s/.*/id/e' /etc/hosts",
+		"sed '/foo/s/a/b/w /tmp/pwn' /etc/hosts",
+		"sed '1r /etc/shadow' /etc/hosts",
+		"sed '1R .env' /etc/hosts",
+		"sed '/root/I w /tmp/pwn' /etc/hosts",
+		"sed -e 'p' --expression '1s/.*/id/e' /etc/hosts",
 		"find /tmp -delete",
 		"find /tmp -exec sh -c id \\;",
 		"awk 'BEGIN{system(\"id\")}'",
 		"awk 'BEGIN { system (\"id\") }'",
+		"awk -- 'BEGIN{system(\"id\")}'",
+		"awk '@include \"/etc/passwd\"'",
+		"awk '@load \"filefuncs\"'",
 		"awk -f /tmp/x.awk /etc/hosts",
 		"awk -l filefuncs '{print}' /etc/hosts",
 		"awk -E /tmp/x.awk /etc/hosts",
@@ -75,6 +88,9 @@ func TestEvaluateCommandReadOnly(t *testing.T) {
 		"sort --output=/tmp/pwn /etc/hosts",
 		"sort --compress-program=sh /etc/hosts",
 		"rg --pre=/bin/sh foo /etc/hosts",
+		"grep -f/app/.env foo /etc/hosts",
+		"grep -f.env foo /etc/hosts",
+		"rg -f/app/.env foo /etc/hosts",
 		"ls > /tmp/x",
 		"ls >> /tmp/x",
 		"cat /app/.env",
@@ -92,12 +108,18 @@ func TestEvaluateCommandReadOnly(t *testing.T) {
 		"ip addr add 192.0.2.5/24 dev eth0",
 		"ip link set eth0 down",
 		"git branch -D main",
+		"git branch pwned",
+		"git -C /srv/app branch pwned",
+		"git show HEAD:.env",
+		"git show main:keys/server.key",
 		"git -c diff.external=/bin/sh diff",
 		"git -c core.fsmonitor=id status",
 		"git --exec-path=/tmp status",
 		"git -p status",
 		"git -C/app/.env status",
 		"docker rm -f app",
+		"docker compose --env-file /app/.env config",
+		"docker compose --file=/app/.env ps",
 		"kubectl delete pod foo",
 		"pm2 restart all",
 		"rm -rf /",
@@ -123,6 +145,13 @@ func TestEvaluateCommandOpsAndDev(t *testing.T) {
 		"touch /srv/app/redeploy.flag",
 		"echo ok > /srv/app/status.txt",
 		"bash -c 'systemctl status nginx'",
+		"chmod 644 /srv/app/config.yaml",
+		"chmod -R 0755 /srv/app",
+		"chmod -x /srv/app/run.sh",
+		"chown deploy:deploy /srv/app/config.yaml",
+		"sed -i 's/a/b/' /srv/app/config.yaml",
+		"sed -n '1,5p' /etc/hosts",
+		"sudo systemctl restart nginx",
 	} {
 		if err := EvaluateCommand(cmd, config.TierOps, allowedPaths, denied); err != nil {
 			t.Errorf("ops should allow %q, got: %v", cmd, err)
@@ -135,6 +164,22 @@ func TestEvaluateCommandOpsAndDev(t *testing.T) {
 		"reboot",
 		"ufw disable",
 		"iptables -F",
+		"sudo reboot",
+		"sudo -u root ufw disable",
+		"env iptables -F",
+		"timeout 10 shutdown -h now",
+		"command shutdown -h now",
+		"systemctl reboot",
+		"systemctl poweroff",
+		"systemctl --host local halt",
+		"eval \"reboot\"",
+		"eval \"$CMD\"",
+		"echo x | xargs reboot",
+		"echo x | xargs sudo ufw disable",
+		"sed -i 's/a/b/' /etc/hosts",
+		"chmod 644 /etc/passwd",
+		"chmod -x /etc/passwd",
+		"chown deploy:deploy /etc/passwd",
 		"bash -c 'ufw disable'",
 		"sh -ec 'ufw disable'",
 		"bash --command 'reboot'",
@@ -154,8 +199,15 @@ func TestEvaluateCommandOpsAndDev(t *testing.T) {
 	for _, cmd := range []string{
 		"rm -rf /",
 		"rm -rf /*",
+		"sudo rm -rf /",
+		"sudo -n rm -rf /",
+		"env rm -rf /",
+		"timeout 10 rm -rf /",
+		"sudo mkfs.ext4 /dev/sda1",
 		"mkfs.ext4 /dev/sda1",
+		"wipefs -a /dev/sda",
 		"dd if=/dev/zero of=/dev/sda",
+		"echo / | xargs rm -rf /",
 		":(){ :|:& };:",
 	} {
 		if err := EvaluateCommand(cmd, config.TierDev, nil, denied); err == nil {
@@ -185,5 +237,22 @@ func TestCheckPath(t *testing.T) {
 	}
 	if err := CheckPath("/srv/app/new.txt", config.TierOps, allowed, denied, true); err != nil {
 		t.Fatalf("write inside allowed_paths failed: %v", err)
+	}
+
+	// Multi-segment **/dir/pattern denied_paths matching.
+	multiDenied := []string{"**/.ssh/id_*", "**/secrets/*.yaml"}
+	if err := CheckPath("/home/deploy/.ssh/id_ed25519", config.TierOps, allowed, multiDenied, false); err == nil {
+		t.Fatalf("**/.ssh/id_* must match /home/deploy/.ssh/id_ed25519")
+	}
+	if err := CheckPath("/srv/app/secrets/prod.yaml", config.TierOps, allowed, multiDenied, false); err == nil {
+		t.Fatalf("**/secrets/*.yaml must match /srv/app/secrets/prod.yaml")
+	}
+
+	// CheckAllowedRoots enforces root containment when configured.
+	if err := CheckAllowedRoots("/srv/app/uploads/file.tgz", allowed); err != nil {
+		t.Fatalf("CheckAllowedRoots inside allowed failed: %v", err)
+	}
+	if err := CheckAllowedRoots("/etc/passwd", allowed); err == nil {
+		t.Fatalf("CheckAllowedRoots outside allowed must fail")
 	}
 }

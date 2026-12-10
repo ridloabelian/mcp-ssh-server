@@ -4,7 +4,6 @@ package policy
 import (
 	"fmt"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"github.com/ridloabelian/mcp-ssh-server/internal/config"
@@ -41,6 +40,27 @@ func CheckPath(targetPath string, tier config.Tier, allowedPaths, deniedPaths []
 		}
 	}
 
+	return nil
+}
+
+// CheckAllowedRoots verifies that targetPath falls inside one of allowedPaths when configured.
+func CheckAllowedRoots(targetPath string, allowedPaths []string) error {
+	if targetPath == "" {
+		return fmt.Errorf("path cannot be empty")
+	}
+	if strings.ContainsRune(targetPath, '\x00') {
+		return fmt.Errorf("path contains null byte")
+	}
+	if len(allowedPaths) == 0 {
+		return nil
+	}
+	norm := normalizePath(targetPath)
+	if !path.IsAbs(norm) {
+		return fmt.Errorf("path %q must be absolute when allowed roots are configured", targetPath)
+	}
+	if !inAllowedRoots(norm, allowedPaths) {
+		return fmt.Errorf("path %q is outside allowed roots", targetPath)
+	}
 	return nil
 }
 
@@ -84,17 +104,25 @@ func matchDeniedPattern(normPath, pattern string) bool {
 	if strings.HasPrefix(pat, "**/") {
 		sub := pat[3:]
 		if !strings.Contains(sub, "/") {
-			if ok, _ := filepath.Match(sub, base); ok {
+			if ok, _ := path.Match(sub, base); ok {
 				return true
 			}
 		}
 		if normPath == sub || strings.HasSuffix(normPath, "/"+sub) {
 			return true
 		}
-		// Also check matching any suffix path segment against sub
+		// Check matching every slash-delimited trailing suffix against sub.
 		if strings.Contains(sub, "/") {
-			if ok, _ := filepath.Match(sub, strings.TrimPrefix(normPath, "/")); ok {
-				return true
+			suffix := strings.TrimPrefix(normPath, "/")
+			for suffix != "" {
+				if ok, _ := path.Match(sub, suffix); ok {
+					return true
+				}
+				idx := strings.IndexByte(suffix, '/')
+				if idx < 0 {
+					break
+				}
+				suffix = suffix[idx+1:]
 			}
 		}
 		return false
@@ -111,11 +139,11 @@ func matchDeniedPattern(normPath, pattern string) bool {
 	if normPath == cleanPat {
 		return true
 	}
-	if ok, _ := filepath.Match(cleanPat, normPath); ok {
+	if ok, _ := path.Match(cleanPat, normPath); ok {
 		return true
 	}
 	if !strings.Contains(pat, "/") {
-		if ok, _ := filepath.Match(pat, base); ok {
+		if ok, _ := path.Match(pat, base); ok {
 			return true
 		}
 	}

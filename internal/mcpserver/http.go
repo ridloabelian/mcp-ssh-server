@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+var validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // HTTPOptions configures the Streamable HTTP server and its security middleware.
 type HTTPOptions struct {
@@ -98,7 +101,7 @@ func isLoopbackListenAddr(listenAddr string) bool {
 func withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := r.Header.Get("X-Request-Id")
-		if reqID == "" {
+		if !validRequestIDRe.MatchString(reqID) {
 			b := make([]byte, 8)
 			_, _ = rand.Read(b)
 			reqID = hex.EncodeToString(b)

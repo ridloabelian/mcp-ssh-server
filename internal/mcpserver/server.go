@@ -50,5 +50,7 @@ func NewServer(deps Dependencies) *mcp.Server {
 		},
 	)
 	registerTools(server, deps)
+	registerResources(server, deps)
+	registerPrompts(server, deps)
 	return server
 }

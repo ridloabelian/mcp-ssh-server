@@ -224,6 +224,27 @@ func resolveRemoteSymlinks(sc *sftp.Client, absPath string, isWrite bool) (strin
 	return "", fmt.Errorf("too many symbolic link levels resolving %q", absPath)
 }
 
+// ResolvePath validates remotePath against policy, resolves remote symlinks,
+// and re-validates the resolved path against policy.
+func (p *Pool) ResolvePath(ctx context.Context, alias, remotePath string, isWrite bool) (string, error) {
+	var resolved string
+	err := p.withSFTP(ctx, alias, func(hc *config.HostConfig, sc *sftp.Client) error {
+		if err := policy.CheckPath(remotePath, hc.Tier, hc.AllowedPaths, hc.DeniedPaths, isWrite); err != nil {
+			return err
+		}
+		r, err := resolveRemotePath(sc, remotePath, isWrite)
+		if err != nil {
+			return err
+		}
+		if err := policy.CheckPath(r, hc.Tier, hc.AllowedPaths, hc.DeniedPaths, isWrite); err != nil {
+			return err
+		}
+		resolved = r
+		return nil
+	})
+	return resolved, err
+}
+
 // ReadFile reads a bounded UTF-8 byte range or line range from a remote file via SFTP.
 func (p *Pool) ReadFile(ctx context.Context, alias, remotePath string, offset int64, maxBytes, startLine, endLine int) (*ReadFileResult, error) {
 	if offset < 0 {
@@ -260,25 +281,20 @@ func (p *Pool) ReadFile(ctx context.Context, alias, remotePath string, offset in
 		}
 		defer f.Close()
 
-		var fileHash string
-		if info.Size() <= maxHashFileSize {
-			h := sha256.New()
-			if _, copyErr := io.Copy(h, f); copyErr == nil {
-				fileHash = hex.EncodeToString(h.Sum(nil))
-			}
-			if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-				return fmt.Errorf("rewind %q: %w", resolved, seekErr)
-			}
-		}
-
 		if startLine > 0 || endLine > 0 {
 			if info.Size() > maxEditFileSize {
 				return fmt.Errorf("file size %d exceeds line-range read limit %d (use byte offset/max_bytes)", info.Size(), maxEditFileSize)
 			}
-			raw, err := io.ReadAll(io.LimitReader(f, maxEditFileSize))
+			raw, err := io.ReadAll(io.LimitReader(f, maxEditFileSize+1))
 			if err != nil {
 				return fmt.Errorf("read %q: %w", resolved, err)
 			}
+			if int64(len(raw)) > maxEditFileSize {
+				return fmt.Errorf("file size exceeds line-range read limit %d (use byte offset/max_bytes)", maxEditFileSize)
+			}
+			sum := sha256.Sum256(raw)
+			fileHash := hex.EncodeToString(sum[:])
+
 			lines := strings.Split(string(raw), "\n")
 			total := len(lines)
 			sLine := startLine
@@ -321,6 +337,17 @@ func (p *Pool) ReadFile(ctx context.Context, alias, remotePath string, offset in
 			return nil
 		}
 
+		var fileHash string
+		if info.Size() <= maxHashFileSize {
+			h := sha256.New()
+			if _, copyErr := io.Copy(h, f); copyErr == nil {
+				fileHash = hex.EncodeToString(h.Sum(nil))
+			}
+			if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+				return fmt.Errorf("rewind %q: %w", resolved, seekErr)
+			}
+		}
+
 		if offset > 0 {
 			if _, err := f.Seek(offset, io.SeekStart); err != nil {
 				return fmt.Errorf("seek %q to %d: %w", resolved, offset, err)
@@ -354,25 +381,16 @@ func (p *Pool) ReadFile(ctx context.Context, alias, remotePath string, offset in
 }
 
 func trimPartialTrailingUTF8(b []byte) []byte {
-	// Walk back at most 3 bytes if the slice ends in an incomplete multi-byte UTF-8 rune.
-	for trim := 0; trim < 4 && len(b) > 0; trim++ {
-		if utf8.Valid(b) {
-			return b
-		}
-		lastStart := len(b) - 1
-		for lastStart > 0 && !utf8.RuneStart(b[lastStart]) && len(b)-lastStart <= 4 {
-			lastStart--
-		}
-		if len(b)-lastStart > 4 {
-			return b
-		}
-		if r, _ := utf8.DecodeRune(b[lastStart:]); r == utf8.RuneError {
-			// Check if cutting at lastStart yields valid UTF-8 (meaning incomplete trailing rune).
-			if utf8.Valid(b[:lastStart]) {
-				return b[:lastStart]
-			}
-		}
-		break
+	if len(b) == 0 {
+		return b
+	}
+	// Walk back at most 3 bytes to locate the start of the trailing rune.
+	lastStart := len(b) - 1
+	for i := 0; i < 3 && lastStart > 0 && !utf8.RuneStart(b[lastStart]); i++ {
+		lastStart--
+	}
+	if !utf8.FullRune(b[lastStart:]) && lastStart > 0 {
+		return b[:lastStart]
 	}
 	return b
 }
@@ -502,6 +520,8 @@ func (p *Pool) WriteFileAtomic(ctx context.Context, alias, remotePath, content s
 		diff := ""
 		if dryRun {
 			diff = unifiedDiff(resolved, oldText, content)
+			diff, _ = redact.Secrets(diff)
+			diff, _, _ = redact.TruncateHeadTailUTF8(diff, 64*1024)
 			res = &WriteFileResult{
 				Host:    alias,
 				Path:    resolved,
@@ -601,6 +621,8 @@ func (p *Pool) PatchFile(ctx context.Context, alias, remotePath, oldText, newTex
 		afterSum := sha256.Sum256([]byte(updated))
 		afterHash := hex.EncodeToString(afterSum[:])
 		diff := unifiedDiff(resolved, orig, updated)
+		diff, _ = redact.Secrets(diff)
+		diff, _, _ = redact.TruncateHeadTailUTF8(diff, 64*1024)
 
 		if !dryRun && updated != orig {
 			mode := info.Mode().Perm()
@@ -649,6 +671,19 @@ func (p *Pool) TransferFile(ctx context.Context, alias, direction, localPath, re
 			return fmt.Errorf("local path blocked by policy: %w", err)
 		}
 
+		resolvedLocal, err := resolveLocalPath(absLocal, !isUpload)
+		if err != nil {
+			return fmt.Errorf("local path blocked by policy: %w", err)
+		}
+		if err := policy.CheckPath(resolvedLocal, config.TierOps, nil, hc.DeniedPaths, !isUpload); err != nil {
+			return fmt.Errorf("local path blocked by policy: %w", err)
+		}
+		if len(p.cfg.Defaults.AllowedLocalPaths) > 0 {
+			if err := policy.CheckAllowedRoots(resolvedLocal, p.cfg.Defaults.AllowedLocalPaths); err != nil {
+				return fmt.Errorf("local path blocked by policy: %w", err)
+			}
+		}
+
 		resolvedRemote, err := resolveRemotePath(sc, remotePath, isUpload)
 		if err != nil {
 			return err
@@ -658,14 +693,14 @@ func (p *Pool) TransferFile(ctx context.Context, alias, direction, localPath, re
 		}
 
 		if isUpload {
-			n, hashHex, err := uploadAtomic(sc, absLocal, resolvedRemote)
+			n, hashHex, err := uploadAtomic(sc, resolvedLocal, resolvedRemote)
 			if err != nil {
 				return err
 			}
 			res = &TransferResult{
 				Host:             alias,
 				Direction:        direction,
-				LocalPath:        absLocal,
+				LocalPath:        resolvedLocal,
 				RemotePath:       resolvedRemote,
 				BytesTransferred: n,
 				SHA256:           hashHex,
@@ -673,14 +708,14 @@ func (p *Pool) TransferFile(ctx context.Context, alias, direction, localPath, re
 			return nil
 		}
 
-		n, hashHex, err := downloadAtomic(sc, resolvedRemote, absLocal)
+		n, hashHex, err := downloadAtomic(sc, resolvedRemote, resolvedLocal)
 		if err != nil {
 			return err
 		}
 		res = &TransferResult{
 			Host:             alias,
 			Direction:        direction,
-			LocalPath:        absLocal,
+			LocalPath:        resolvedLocal,
 			RemotePath:       resolvedRemote,
 			BytesTransferred: n,
 			SHA256:           hashHex,
@@ -688,6 +723,50 @@ func (p *Pool) TransferFile(ctx context.Context, alias, direction, localPath, re
 		return nil
 	})
 	return res, err
+}
+
+func resolveLocalPath(absLocal string, isWrite bool) (string, error) {
+	if !isWrite {
+		resolved, err := filepath.EvalSymlinks(absLocal)
+		if err != nil {
+			return "", fmt.Errorf("resolve local path %q: %w", absLocal, err)
+		}
+		return filepath.Clean(resolved), nil
+	}
+
+	if info, err := os.Lstat(absLocal); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing local write through symbolic link %q", absLocal)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat local path %q: %w", absLocal, err)
+	}
+
+	cur := absLocal
+	var tail []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			realBase, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", fmt.Errorf("resolve local path %q: %w", absLocal, evalErr)
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				realBase = filepath.Join(realBase, tail[i])
+			}
+			return filepath.Clean(realBase), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stat local path %q: %w", absLocal, err)
+		}
+		tail = append(tail, filepath.Base(cur))
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Clean(absLocal), nil
 }
 
 func writeAtomicSFTP(sc *sftp.Client, targetPath string, data []byte, mode os.FileMode) error {

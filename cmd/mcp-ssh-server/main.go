@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +22,7 @@ import (
 	"github.com/ridloabelian/mcp-ssh-server/internal/sshpool"
 )
 
-var version = "v0.1.0"
+var version = "v0.2.0"
 
 func main() {
 	var (
@@ -29,6 +30,7 @@ func main() {
 		sshConfigPath     = flag.String("ssh-config-file", os.Getenv("MCP_SSH_CONFIG_FILE"), "Path to OpenSSH config file (defaults to ~/.ssh/config)")
 		loadSSHConfig     = flag.Bool("ssh-config", envBool("MCP_LOAD_SSH_CONFIG", true), "Import concrete Host aliases from ~/.ssh/config")
 		discoverTailscale = flag.Bool("discover-tailscale", envBool("MCP_DISCOVER_TAILSCALE", false), "Discover online Tailscale peers via tailscale status --json")
+		localRootsRaw     = flag.String("local-root", os.Getenv("MCP_LOCAL_ROOT"), "Comma-separated allowed local directory roots for transfer_file")
 		transport         = flag.String("transport", envOr("MCP_TRANSPORT", "stdio"), "MCP transport: stdio or http")
 		listenAddr        = flag.String("listen", envOr("MCP_LISTEN", "127.0.0.1:8080"), "HTTP listen address when --transport=http")
 		endpoint          = flag.String("endpoint", envOr("MCP_ENDPOINT", "/mcp"), "Streamable HTTP MCP endpoint path")
@@ -57,6 +59,18 @@ func main() {
 	if err != nil {
 		slogger.Error("failed to load configuration", "err", err)
 		os.Exit(1)
+	}
+	if roots := parseLocalRoots(*localRootsRaw); len(roots) > 0 {
+		seen := make(map[string]bool, len(cfg.Defaults.AllowedLocalPaths))
+		for _, p := range cfg.Defaults.AllowedLocalPaths {
+			seen[p] = true
+		}
+		for _, r := range roots {
+			if !seen[r] {
+				seen[r] = true
+				cfg.Defaults.AllowedLocalPaths = append(cfg.Defaults.AllowedLocalPaths, r)
+			}
+		}
 	}
 
 	auditLogger, err := audit.NewLogger(*auditLogPath, slogger)
@@ -158,4 +172,24 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func parseLocalRoots(raw string) []string {
+	var out []string
+	home, _ := os.UserHomeDir()
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if home != "" {
+			if p == "~" {
+				p = home
+			} else if strings.HasPrefix(p, "~/") {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+		out = append(out, filepath.Clean(p))
+	}
+	return out
 }

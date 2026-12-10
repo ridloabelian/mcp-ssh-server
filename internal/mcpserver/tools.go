@@ -14,13 +14,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ridloabelian/mcp-ssh-server/internal/audit"
-	"github.com/ridloabelian/mcp-ssh-server/internal/config"
 	"github.com/ridloabelian/mcp-ssh-server/internal/parse"
 	"github.com/ridloabelian/mcp-ssh-server/internal/policy"
 	"github.com/ridloabelian/mcp-ssh-server/internal/sshpool"
 )
 
-var safeIdentifierRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]*$`)
+var (
+	safeIdentifierRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]*$`)
+	safeSinceRe      = regexp.MustCompile(`^(?:[0-9]+[smhdw]|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}Z?)?)$`)
+)
 
 func boolPtr(v bool) *bool { return &v }
 
@@ -307,6 +309,7 @@ type fleetExecInput struct {
 	Command         string   `json:"command" jsonschema:"Command to run across selected hosts (validated independently per host tier)."`
 	Hosts           []string `json:"hosts,omitempty" jsonschema:"Optional explicit list of host aliases. Defaults to all hosts matching tag or all configured hosts."`
 	Tag             string   `json:"tag,omitempty" jsonschema:"Optional tag filter when hosts is omitted."`
+	Workdir         string   `json:"workdir,omitempty" jsonschema:"Optional working directory on target hosts."`
 	MaxWorkers      int      `json:"max_workers,omitempty" jsonschema:"Maximum concurrent SSH executions (1-16, default 5)."`
 	TimeoutSec      int      `json:"timeout_sec,omitempty" jsonschema:"Per-host timeout in seconds."`
 	MaxOutputBytes  int      `json:"max_output_bytes,omitempty" jsonschema:"Per-host output byte cap."`
@@ -344,6 +347,16 @@ func registerFleetExec(server *mcp.Server, deps Dependencies) {
 		start := time.Now()
 		targets, err := deps.Config.ResolveTargets(in.Hosts, in.Tag)
 		if err != nil {
+			deps.Audit.Log(audit.Entry{
+				RequestID:  requestIDFromContext(ctx),
+				Transport:  deps.Transport,
+				Tool:       "fleet_exec",
+				Command:    in.Command,
+				Path:       in.Workdir,
+				Decision:   "error",
+				Reason:     err.Error(),
+				DurationMS: time.Since(start).Milliseconds(),
+			})
 			return nil, fleetExecOutput{}, err
 		}
 		if len(targets) == 0 {
@@ -369,18 +382,23 @@ func registerFleetExec(server *mcp.Server, deps Dependencies) {
 			wg.Add(1)
 			go func(idx int, target string) {
 				defer wg.Done()
+				tierName := ""
+				if hc, hcErr := deps.Pool.HostConfig(target); hcErr == nil {
+					tierName = string(hc.Tier)
+				}
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 				case <-ctx.Done():
-					results[idx] = fleetHostResult{Host: target, Success: false, Error: ctx.Err().Error()}
+					results[idx] = fleetHostResult{Host: target, Tier: tierName, Success: false, Error: ctx.Err().Error()}
 					return
 				}
 
-				res, execErr := executeOnHost(ctx, deps, "fleet_exec", target, in.Command, "", in.TimeoutSec, in.MaxOutputBytes, in.ParseStructured)
+				res, execErr := executeOnHost(ctx, deps, "fleet_exec", target, in.Command, in.Workdir, in.TimeoutSec, in.MaxOutputBytes, in.ParseStructured)
 				if execErr != nil {
 					results[idx] = fleetHostResult{
 						Host:    target,
+						Tier:    tierName,
 						Success: false,
 						Error:   execErr.Error(),
 					}
@@ -429,6 +447,7 @@ type hostSnapshotInput struct {
 type hostSnapshotOutput struct {
 	Host             string `json:"host"`
 	OS               string `json:"os,omitempty"`
+	Distro           string `json:"distro,omitempty"`
 	Hostname         string `json:"hostname,omitempty"`
 	Uptime           any    `json:"uptime,omitempty"`
 	CPUCores         int    `json:"cpu_cores,omitempty"`
@@ -453,9 +472,10 @@ func registerHostSnapshot(server *mcp.Server, deps Dependencies) {
 
 		snapshotScript := `printf '__HOST__\n'; hostname 2>/dev/null || uname -n;
 printf '__OS__\n'; uname -srm;
+printf '__DISTRO__\n'; if [ -r /etc/os-release ]; then ( . /etc/os-release 2>/dev/null && printf '%s\n' "${PRETTY_NAME:-}" ); fi;
 printf '__CPU__\n'; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0;
 printf '__UPTIME__\n'; uptime 2>/dev/null || true;
-printf '__FREE__\n'; free -m 2>/dev/null || true;
+printf '__FREE__\n'; if command -v free >/dev/null 2>&1; then free -m 2>/dev/null || true; elif [ -r /proc/meminfo ]; then awk '/^MemTotal:/{mt=$2} /^MemFree:/{mf=$2} /^MemAvailable:/{ma=$2} /^Buffers:/{bu=$2} /^Cached:/{ca=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{if (mt>0) {bc=bu+ca; if (ma==0) ma=mf+bc; mu=mt-mf-bc; if (mu<0) mu=mt-ma; printf "               total        used        free      shared  buff/cache   available\n"; printf "Mem:        %8d    %8d    %8d    %8d    %8d    %8d\n", int(mt/1024), int(mu/1024), int(mf/1024), 0, int(bc/1024), int(ma/1024); printf "Swap:       %8d    %8d    %8d\n", int(st/1024), int((st-sf)/1024), int(sf/1024);}}' /proc/meminfo 2>/dev/null || true; fi;
 printf '__DF__\n'; df -Ph 2>/dev/null || df -h 2>/dev/null || true;
 printf '__SYSTEMD__\n'; if command -v systemctl >/dev/null 2>&1; then systemctl --failed --no-legend --no-pager 2>/dev/null || true; fi;
 printf '__SOCKETS__\n'; if command -v ss >/dev/null 2>&1; then ss -lnt 2>/dev/null | head -n 40; elif command -v netstat >/dev/null 2>&1; then netstat -lnt 2>/dev/null | head -n 40; fi`
@@ -497,6 +517,7 @@ printf '__SOCKETS__\n'; if command -v ss >/dev/null 2>&1; then ss -lnt 2>/dev/nu
 			Host:             in.Host,
 			Hostname:         strings.TrimSpace(sec["HOST"]),
 			OS:               strings.TrimSpace(sec["OS"]),
+			Distro:           strings.TrimSpace(sec["DISTRO"]),
 			CPUCores:         cpus,
 			Uptime:           uptimeParsed,
 			Memory:           freeParsed,
@@ -537,16 +558,17 @@ func parseSections(raw string) map[string]string {
 
 type tailLogsInput struct {
 	Host   string `json:"host" jsonschema:"Target host alias."`
-	Source string `json:"source" jsonschema:"Log source: journald, file, docker, or pm2."`
+	Source string `json:"source" jsonschema:"Log source: journald, file, docker, podman, or pm2."`
 	Target string `json:"target,omitempty" jsonschema:"Service/unit name, file path, container name, or pm2 app name."`
 	Lines  int    `json:"lines,omitempty" jsonschema:"Number of trailing lines to fetch (1-500, default 100)."`
+	Since  string `json:"since,omitempty" jsonschema:"Optional relative duration or timestamp (e.g. 15m, 1h, 2026-01-01T00:00:00Z) for journald, docker, or podman."`
 	Grep   string `json:"grep,omitempty" jsonschema:"Optional literal substring filter (grep -F)."`
 }
 
 func registerTailLogs(server *mcp.Server, deps Dependencies) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tail_logs",
-		Description: "Safely tail bounded logs from journald, files, docker containers, or pm2 apps with secret redaction.",
+		Description: "Safely tail bounded logs from journald, files, docker/podman containers, or pm2 apps with secret redaction.",
 		Annotations: readOnlyAnnotations(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in tailLogsInput) (*mcp.CallToolResult, execCommandOutput, error) {
 		start := time.Now()
@@ -579,6 +601,17 @@ func registerTailLogs(server *mcp.Server, deps Dependencies) {
 			return execCommandOutput{}, rejectErr
 		}
 
+		if in.Since != "" {
+			if !safeSinceRe.MatchString(in.Since) {
+				out, rErr := logReject("deny", fmt.Errorf("invalid since value %q", in.Since))
+				return nil, out, rErr
+			}
+			if in.Source != "journald" && in.Source != "docker" && in.Source != "podman" {
+				out, rErr := logReject("error", fmt.Errorf("since filter is only supported for journald, docker, or podman"))
+				return nil, out, rErr
+			}
+		}
+
 		var cmd string
 		switch in.Source {
 		case "journald":
@@ -591,22 +624,34 @@ func registerTailLogs(server *mcp.Server, deps Dependencies) {
 			} else {
 				cmd = fmt.Sprintf("journalctl -n %d --no-pager", lines)
 			}
+			if in.Since != "" {
+				cmd += fmt.Sprintf(" --since %s", shellQuoteArg(journalSinceArg(in.Since)))
+			}
 		case "file":
 			if in.Target == "" {
 				out, rErr := logReject("error", fmt.Errorf("target file path is required when source=file"))
 				return nil, out, rErr
 			}
-			if err := policy.CheckPath(in.Target, hc.Tier, hc.AllowedPaths, hc.DeniedPaths, false); err != nil {
-				out, rErr := logReject("deny", err)
+			resolved, resErr := deps.Pool.ResolvePath(ctx, in.Host, in.Target, false)
+			if resErr != nil {
+				decision := "error"
+				if strings.Contains(resErr.Error(), "denied") || strings.Contains(resErr.Error(), "policy") {
+					decision = "deny"
+				}
+				out, rErr := logReject(decision, resErr)
 				return nil, out, rErr
 			}
-			cmd = fmt.Sprintf("tail -n %d -- %s", lines, shellQuoteArg(in.Target))
-		case "docker":
+			cmd = fmt.Sprintf("tail -n %d -- %s", lines, shellQuoteArg(resolved))
+		case "docker", "podman":
 			if in.Target == "" || !safeIdentifierRe.MatchString(in.Target) {
-				out, rErr := logReject("deny", fmt.Errorf("valid container target is required for source=docker"))
+				out, rErr := logReject("deny", fmt.Errorf("valid container target is required for source=%s", in.Source))
 				return nil, out, rErr
 			}
-			cmd = fmt.Sprintf("docker logs --tail %d -- %s", lines, shellQuoteArg(in.Target))
+			sinceFlag := ""
+			if in.Since != "" {
+				sinceFlag = fmt.Sprintf(" --since %s", shellQuoteArg(in.Since))
+			}
+			cmd = fmt.Sprintf("%s logs --tail %d%s -- %s", in.Source, lines, sinceFlag, shellQuoteArg(in.Target))
 		case "pm2":
 			if in.Target != "" && !safeIdentifierRe.MatchString(in.Target) {
 				out, rErr := logReject("deny", fmt.Errorf("invalid pm2 target %q", in.Target))
@@ -618,12 +663,12 @@ func registerTailLogs(server *mcp.Server, deps Dependencies) {
 				cmd = fmt.Sprintf("pm2 logs --lines %d --nostream", lines)
 			}
 		default:
-			out, rErr := logReject("error", fmt.Errorf("unsupported source %q (expected journald, file, docker, or pm2)", in.Source))
+			out, rErr := logReject("error", fmt.Errorf("unsupported source %q (expected journald, file, docker, podman, or pm2)", in.Source))
 			return nil, out, rErr
 		}
 
 		if in.Grep != "" {
-			cmd += fmt.Sprintf(" | grep -F -- %s || true", shellQuoteArg(in.Grep))
+			cmd += fmt.Sprintf(" | (grep -F -- %s; _rc=$?; [ \"$_rc\" -eq 1 ] && exit 0; exit \"$_rc\")", shellQuoteArg(in.Grep))
 		}
 
 		res, err := deps.Pool.Exec(ctx, in.Host, cmd, "", 20, hc.MaxOutputBytes)
@@ -674,6 +719,33 @@ func registerTailLogs(server *mcp.Server, deps Dependencies) {
 
 func shellQuoteArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func journalSinceArg(since string) string {
+	if len(since) < 2 {
+		return since
+	}
+	unit := since[len(since)-1]
+	num := since[:len(since)-1]
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return since
+		}
+	}
+	switch unit {
+	case 's':
+		return num + " seconds ago"
+	case 'm':
+		return num + " minutes ago"
+	case 'h':
+		return num + " hours ago"
+	case 'd':
+		return num + " days ago"
+	case 'w':
+		return num + " weeks ago"
+	default:
+		return since
+	}
 }
 
 // --- 6. read_file ---
@@ -750,6 +822,9 @@ func registerWriteFile(server *mcp.Server, deps Dependencies) {
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid octal mode %q: %w", in.Mode, err)
 			}
+			if parsed > 0o777 {
+				return nil, nil, fmt.Errorf("invalid octal mode %q: permission bits above 0777 are not allowed", in.Mode)
+			}
 			mode = os.FileMode(parsed)
 		}
 		res, err := deps.Pool.WriteFileAtomic(ctx, in.Host, in.Path, in.Content, mode, in.DryRun)
@@ -818,25 +893,26 @@ func registerTransferFile(server *mcp.Server, deps Dependencies) {
 
 type jobManageInput struct {
 	Host     string `json:"host" jsonschema:"Target host alias."`
-	Action   string `json:"action" jsonschema:"Job action: start, read, kill, or list."`
+	Action   string `json:"action" jsonschema:"Job action: start, read, kill, list, or clean."`
 	Command  string `json:"command,omitempty" jsonschema:"Command to execute when action=start."`
 	Workdir  string `json:"workdir,omitempty" jsonschema:"Optional working directory when action=start."`
-	JobID    string `json:"job_id,omitempty" jsonschema:"Job identifier returned by start when action=read or kill."`
+	JobID    string `json:"job_id,omitempty" jsonschema:"Job identifier returned by start when action=read, kill, or clean (optional for clean to remove all finished jobs)."`
 	Cursor   int64  `json:"cursor,omitempty" jsonschema:"Byte offset cursor when action=read."`
 	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"Maximum output bytes when action=read."`
 	Force    bool   `json:"force,omitempty" jsonschema:"Use SIGKILL instead of SIGTERM when action=kill."`
 }
 
 type jobManageOutput struct {
-	Action string              `json:"action"`
-	Job    *sshpool.JobStatus  `json:"job,omitempty"`
-	Jobs   []sshpool.JobStatus `json:"jobs,omitempty"`
+	Action  string              `json:"action"`
+	Job     *sshpool.JobStatus  `json:"job,omitempty"`
+	Jobs    []sshpool.JobStatus `json:"jobs,omitempty"`
+	Cleaned int                 `json:"cleaned,omitempty"`
 }
 
 func registerJobManage(server *mcp.Server, deps Dependencies) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "job_manage",
-		Description: "Start, poll incremental output, list, or kill detached persistent background jobs on a remote host.",
+		Description: "Start, poll incremental output, list, kill, or clean detached persistent background jobs on a remote host.",
 		Annotations: mutatingAnnotations(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobManageInput) (*mcp.CallToolResult, jobManageOutput, error) {
 		start := time.Now()
@@ -876,8 +952,12 @@ func registerJobManage(server *mcp.Server, deps Dependencies) {
 				list = []sshpool.JobStatus{}
 			}
 			out.Jobs = list
+		case "clean":
+			var cleaned int
+			cleaned, err = deps.Pool.CleanJobs(ctx, in.Host, in.JobID)
+			out.Cleaned = cleaned
 		default:
-			err = fmt.Errorf("invalid action %q (expected start, read, kill, or list)", in.Action)
+			err = fmt.Errorf("invalid action %q (expected start, read, kill, list, or clean)", in.Action)
 		}
 
 		decision := "allow"
@@ -950,6 +1030,3 @@ func boolValue(ok bool, fn func() int) int {
 	}
 	return fn()
 }
-
-// Keep unused config import check happy if needed.
-var _ = config.TierReadOnly

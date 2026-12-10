@@ -202,6 +202,46 @@ func TestPoolProxyJumpAndTimeoutAndRedaction(t *testing.T) {
 	if bastion.ConnCount.Load() != beforeBastionConns+1 {
 		t.Fatalf("expected 1 pooled ad-hoc bastion connection, got delta=%d", bastion.ConnCount.Load()-beforeBastionConns)
 	}
+
+	// Verify 3-hop comma-separated ProxyJump (bastion -> bastion2 -> target).
+	bastion2 := startTestSSHServer(t, t.TempDir())
+	cfg.Hosts["bastion2"] = &config.HostConfig{
+		Alias:             "bastion2",
+		Host:              bastion2.Host,
+		Port:              bastion2.Port,
+		User:              "jump2",
+		Tier:              config.TierReadOnly,
+		IdentityFile:      bastion2.ClientKeyPath,
+		KnownHostsFile:    bastion2.KnownHostsPath,
+		MaxSessions:       2,
+		ConnectTimeoutSec: 5,
+		CommandTimeoutSec: 10,
+		MaxOutputBytes:    65536,
+	}
+	cfg.Hosts["target-3hop"] = &config.HostConfig{
+		Alias:             "target-3hop",
+		Host:              target.Host,
+		Port:              target.Port,
+		User:              "deploy",
+		Tier:              config.TierReadOnly,
+		ProxyJump:         "bastion,bastion2",
+		IdentityFile:      target.ClientKeyPath,
+		KnownHostsFile:    target.KnownHostsPath,
+		MaxSessions:       2,
+		ConnectTimeoutSec: 5,
+		CommandTimeoutSec: 10,
+		MaxOutputBytes:    65536,
+	}
+	beforeTargetConns := target.ConnCount.Load()
+	beforeB2Conns := bastion2.ConnCount.Load()
+	res3, err := pool.Exec(context.Background(), "target-3hop", "echo three-hop-ok", "", 5, 4096)
+	if err != nil || strings.TrimSpace(res3.Stdout) != "three-hop-ok" {
+		t.Fatalf("3-hop proxy_jump failed: %v %+v", err, res3)
+	}
+	if bastion2.ConnCount.Load() != beforeB2Conns+1 || target.ConnCount.Load() != beforeTargetConns+1 {
+		t.Fatalf("expected +1 conn on bastion2 and target, got b2=%d target=%d",
+			bastion2.ConnCount.Load()-beforeB2Conns, target.ConnCount.Load()-beforeTargetConns)
+	}
 }
 
 func TestPoolSFTPAndJobs(t *testing.T) {
@@ -365,5 +405,74 @@ func TestPoolSFTPAndJobs(t *testing.T) {
 	}
 	if killed.JobID != job.JobID {
 		t.Fatalf("unexpected kill response: %+v", killed)
+	}
+
+	// PatchFile diff must redact secrets in surrounding context lines.
+	secretCfg := filepath.Join(remoteDir, "app-secrets.conf")
+	secretBody := "API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456\nworkers=2\n"
+	if _, err := pool.WriteFileAtomic(ctx, "node", secretCfg, secretBody, 0o600, false); err != nil {
+		t.Fatalf("write secretCfg: %v", err)
+	}
+	patchRes, err := pool.PatchFile(ctx, "node", secretCfg, "workers=2", "workers=4", false, "", true)
+	if err != nil {
+		t.Fatalf("patch secretCfg dry-run: %v", err)
+	}
+	if strings.Contains(patchRes.Diff, "abcdefghijklmnopqrstuvwxyz123456") {
+		t.Fatalf("secret leaked in PatchFile diff: %s", patchRes.Diff)
+	}
+
+	// TransferFile rejects local symlink pointing to .env and enforces AllowedLocalPaths.
+	localDir := t.TempDir()
+	localEnv := filepath.Join(localDir, ".env")
+	_ = os.WriteFile(localEnv, []byte("SECRET=topsecret\n"), 0o600)
+	localEnvLink := filepath.Join(localDir, "upload-link.txt")
+	if err := os.Symlink(localEnv, localEnvLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.TransferFile(ctx, "node", "upload", localEnvLink, filepath.Join(remoteDir, "should-fail.txt")); err == nil {
+		t.Fatalf("TransferFile upload through local symlink to .env must fail")
+	}
+
+	allowedLocalDir := t.TempDir()
+	outsideLocalFile := filepath.Join(localDir, "outside.txt")
+	_ = os.WriteFile(outsideLocalFile, []byte("outside-data"), 0o644)
+	cfg.Defaults.AllowedLocalPaths = []string{allowedLocalDir}
+	if _, err := pool.TransferFile(ctx, "node", "upload", outsideLocalFile, filepath.Join(remoteDir, "blocked.txt")); err == nil {
+		t.Fatalf("TransferFile upload outside AllowedLocalPaths must fail")
+	}
+	insideLocalFile := filepath.Join(allowedLocalDir, "inside.txt")
+	_ = os.WriteFile(insideLocalFile, []byte("inside-data"), 0o644)
+	if _, err := pool.TransferFile(ctx, "node", "upload", insideLocalFile, filepath.Join(remoteDir, "allowed.txt")); err != nil {
+		t.Fatalf("TransferFile upload inside AllowedLocalPaths failed: %v", err)
+	}
+	cfg.Defaults.AllowedLocalPaths = nil
+
+	// CleanJobs refuses running job, redacts Command preview, and cleans finished job.
+	secretJob, err := pool.StartJob(ctx, "node", "TOKEN=sk-proj-abcdefghijklmnopqrstuvwxyz123456 sleep 5", remoteDir)
+	if err != nil {
+		t.Fatalf("StartJob secretJob: %v", err)
+	}
+	if strings.Contains(secretJob.Command, "abcdefghijklmnopqrstuvwxyz123456") {
+		t.Fatalf("secret leaked in StartJob.Command: %s", secretJob.Command)
+	}
+	if _, err := pool.CleanJobs(ctx, "node", secretJob.JobID); err == nil {
+		t.Fatalf("CleanJobs must refuse to clean running job")
+	}
+	if _, err := pool.KillJob(ctx, "node", secretJob.JobID, true); err != nil {
+		t.Fatalf("KillJob secretJob: %v", err)
+	}
+	readKilled, err := pool.ReadJob(ctx, "node", secretJob.JobID, 0, 1024)
+	if err != nil {
+		t.Fatalf("ReadJob secretJob: %v", err)
+	}
+	if strings.Contains(readKilled.Command, "abcdefghijklmnopqrstuvwxyz123456") {
+		t.Fatalf("secret leaked in ReadJob.Command: %s", readKilled.Command)
+	}
+	cleanedCount, err := pool.CleanJobs(ctx, "node", secretJob.JobID)
+	if err != nil || cleanedCount != 1 {
+		t.Fatalf("CleanJobs finished secretJob failed: count=%d err=%v", cleanedCount, err)
+	}
+	if _, err := pool.CleanJobs(ctx, "node", job.JobID); err != nil {
+		t.Fatalf("CleanJobs killed job failed: %v", err)
 	}
 }

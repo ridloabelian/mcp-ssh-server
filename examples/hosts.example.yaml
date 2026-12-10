@@ -8,6 +8,10 @@ defaults:
   command_timeout_sec: 30
   max_output_bytes: 262144
   max_sessions_per_host: 4
+  # Optional local gateway roots allowed for transfer_file uploads/downloads (also configurable via --local-root / MCP_LOCAL_ROOT)
+  # allowed_local_paths:
+  #   - ~/transfers
+  #   - /srv/artifacts
   denied_paths:
     - "**/.env"
     - "**/.env.*"
@@ -37,6 +41,7 @@ hosts:
     tags:
       - staging
       - app
+    # Supports single alias, [user@]host[:port], or comma-separated multi-hop chain (e.g. "bastion,internal-jump")
     proxy_jump: bastion
     allowed_paths:
       - /srv/app

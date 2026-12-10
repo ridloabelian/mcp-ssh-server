@@ -35,8 +35,28 @@ var secretRules = []rule{
 		replacement: "[REDACTED_AWS_KEY]",
 	},
 	{
+		re:          regexp.MustCompile(`\bASIA[0-9A-Z]{16}\b`),
+		replacement: "[REDACTED_AWS_KEY]",
+	},
+	{
+		re:          regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		replacement: "[REDACTED_GOOGLE_KEY]",
+	},
+	{
+		re:          regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		replacement: "[REDACTED_JWT]",
+	},
+	{
+		re:          regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|tskey-[A-Za-z0-9-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})\b`),
+		replacement: "[REDACTED_TOKEN]",
+	},
+	{
 		re:          regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`),
 		replacement: "Bearer [REDACTED]",
+	},
+	{
+		re:          regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}`),
+		replacement: "Basic [REDACTED]",
 	},
 	{
 		re:          regexp.MustCompile(`(?i)\b(https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?|ssh)://[^\s:/@]+:[^\s/@]+@`),
@@ -45,6 +65,10 @@ var secretRules = []rule{
 	{
 		re:          regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s"']+|"[^"]*"|'[^']*')`),
 		replacement: "$1=[REDACTED]",
+	},
+	{
+		re:          regexp.MustCompile(`(?i)(["']?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY)[A-Z0-9_]*["']?\s*:\s*)(?:"[^"\r\n\[\]]{4,}"|'[^'\r\n\[\]]{4,}'|[A-Za-z0-9._~/+=-]{6,})`),
+		replacement: `${1}"[REDACTED]"`,
 	},
 }
 

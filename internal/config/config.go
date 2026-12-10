@@ -2,10 +2,12 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -58,7 +60,34 @@ type DefaultsConfig struct {
 	MaxOutputBytes     int      `yaml:"max_output_bytes"`
 	MaxSessionsPerHost int      `yaml:"max_sessions_per_host"`
 	DeniedPaths        []string `yaml:"denied_paths"`
+	AllowedLocalPaths  []string `yaml:"allowed_local_paths"`
 	InsecureIgnoreHost bool     `yaml:"insecure_ignore_host_key"`
+}
+
+type rawHostConfig struct {
+	Host               string   `yaml:"host"`
+	Port               int      `yaml:"port"`
+	User               string   `yaml:"user"`
+	Tier               Tier     `yaml:"tier"`
+	Tags               []string `yaml:"tags"`
+	Description        string   `yaml:"description"`
+	IdentityFile       string   `yaml:"identity_file"`
+	KeyPassphrase      string   `yaml:"key_passphrase"`
+	Password           string   `yaml:"password"`
+	ProxyJump          string   `yaml:"proxy_jump"`
+	KnownHostsFile     string   `yaml:"known_hosts_file"`
+	InsecureIgnoreHost *bool    `yaml:"insecure_ignore_host_key"`
+	AllowedPaths       []string `yaml:"allowed_paths"`
+	DeniedPaths        []string `yaml:"denied_paths"`
+	MaxSessions        int      `yaml:"max_sessions"`
+	ConnectTimeoutSec  int      `yaml:"connect_timeout_sec"`
+	CommandTimeoutSec  int      `yaml:"command_timeout_sec"`
+	MaxOutputBytes     int      `yaml:"max_output_bytes"`
+}
+
+type rawConfig struct {
+	Defaults DefaultsConfig            `yaml:"defaults"`
+	Hosts    map[string]*rawHostConfig `yaml:"hosts"`
 }
 
 // HostConfig defines connection and security policy settings for a single SSH target.
@@ -114,30 +143,60 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read config %s: %w", opts.ConfigPath, err)
 		}
-		if err := yaml.Unmarshal(raw, cfg); err != nil {
+		rc := rawConfig{Defaults: cfg.Defaults}
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec.KnownFields(true)
+		if err := dec.Decode(&rc); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("parse YAML config %s: %w", opts.ConfigPath, err)
 		}
-		if cfg.Hosts == nil {
-			cfg.Hosts = make(map[string]*HostConfig)
+		cfg.Defaults = rc.Defaults
+		for alias, rhc := range rc.Hosts {
+			if rhc == nil {
+				return nil, fmt.Errorf("host %q has empty config", alias)
+			}
+			hc := &HostConfig{
+				Alias:             alias,
+				Host:              rhc.Host,
+				Port:              rhc.Port,
+				User:              rhc.User,
+				Tier:              rhc.Tier,
+				Tags:              rhc.Tags,
+				Description:       rhc.Description,
+				IdentityFile:      rhc.IdentityFile,
+				KeyPassphrase:     rhc.KeyPassphrase,
+				Password:          rhc.Password,
+				ProxyJump:         rhc.ProxyJump,
+				KnownHostsFile:    rhc.KnownHostsFile,
+				AllowedPaths:      rhc.AllowedPaths,
+				DeniedPaths:       rhc.DeniedPaths,
+				MaxSessions:       rhc.MaxSessions,
+				ConnectTimeoutSec: rhc.ConnectTimeoutSec,
+				CommandTimeoutSec: rhc.CommandTimeoutSec,
+				MaxOutputBytes:    rhc.MaxOutputBytes,
+				Source:            "yaml",
+			}
+			if hc.Host == "" {
+				hc.Host = alias
+			}
+			if rhc.InsecureIgnoreHost != nil {
+				hc.InsecureIgnoreHost = *rhc.InsecureIgnoreHost
+			}
+			cfg.Hosts[alias] = hc
 		}
-	}
-
-	if err := normalizeDefaults(&cfg.Defaults); err != nil {
+		if err := normalizeDefaults(&cfg.Defaults); err != nil {
+			return nil, err
+		}
+		for alias, hc := range cfg.Hosts {
+			var explicitInsecure *bool
+			if rhc := rc.Hosts[alias]; rhc != nil {
+				explicitInsecure = rhc.InsecureIgnoreHost
+			}
+			if err := normalizeHost(hc, cfg.Defaults, explicitInsecure); err != nil {
+				return nil, fmt.Errorf("host %q: %w", alias, err)
+			}
+		}
+	} else if err := normalizeDefaults(&cfg.Defaults); err != nil {
 		return nil, err
-	}
-
-	for alias, hc := range cfg.Hosts {
-		if hc == nil {
-			return nil, fmt.Errorf("host %q has empty config", alias)
-		}
-		hc.Alias = alias
-		if hc.Host == "" {
-			hc.Host = alias
-		}
-		hc.Source = "yaml"
-		if err := normalizeHost(hc, cfg.Defaults); err != nil {
-			return nil, fmt.Errorf("host %q: %w", alias, err)
-		}
 	}
 
 	if opts.LoadSSHConfig {
@@ -215,10 +274,21 @@ func normalizeDefaults(d *DefaultsConfig) error {
 	if d.DeniedPaths == nil {
 		d.DeniedPaths = append([]string(nil), DefaultDeniedPaths...)
 	}
+	if len(d.AllowedLocalPaths) > 0 {
+		cleaned := make([]string, 0, len(d.AllowedLocalPaths))
+		for _, p := range d.AllowedLocalPaths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			cleaned = append(cleaned, filepath.Clean(expandHome(expandEnvValue(trimmed))))
+		}
+		d.AllowedLocalPaths = cleaned
+	}
 	return nil
 }
 
-func normalizeHost(hc *HostConfig, def DefaultsConfig) error {
+func normalizeHost(hc *HostConfig, def DefaultsConfig, explicitInsecure *bool) error {
 	var err error
 	hc.Password, err = resolveEnvStrict(hc.Password)
 	if err != nil {
@@ -252,7 +322,9 @@ func normalizeHost(hc *HostConfig, def DefaultsConfig) error {
 	} else {
 		hc.KnownHostsFile = expandHome(expandEnvValue(hc.KnownHostsFile))
 	}
-	if !hc.InsecureIgnoreHost {
+	if explicitInsecure != nil {
+		hc.InsecureIgnoreHost = *explicitInsecure
+	} else if !hc.InsecureIgnoreHost {
 		hc.InsecureIgnoreHost = def.InsecureIgnoreHost
 	}
 	if hc.Tier == "" {
@@ -320,8 +392,18 @@ func mergeSSHConfig(cfg *Config, path string) error {
 			}
 			idFiles, _ := parsed.GetAll(alias, "IdentityFile")
 			idFile := ""
-			if len(idFiles) > 0 {
-				idFile = expandHome(idFiles[0])
+			for _, candidate := range idFiles {
+				expanded := expandHome(candidate)
+				if expanded == "" {
+					continue
+				}
+				if idFile == "" {
+					idFile = expanded
+				}
+				if _, statErr := os.Stat(expanded); statErr == nil {
+					idFile = expanded
+					break
+				}
 			}
 			proxyJump, _ := parsed.Get(alias, "ProxyJump")
 			if strings.EqualFold(proxyJump, "none") {
@@ -348,7 +430,7 @@ func mergeSSHConfig(cfg *Config, path string) error {
 				KnownHostsFile: knownHosts,
 				Source:         "ssh-config",
 			}
-			if err := normalizeHost(hc, cfg.Defaults); err != nil {
+			if err := normalizeHost(hc, cfg.Defaults, nil); err != nil {
 				return fmt.Errorf("ssh-config host %q: %w", alias, err)
 			}
 			cfg.Hosts[alias] = hc
@@ -415,7 +497,7 @@ func mergeTailscalePeers(cfg *Config, runner func(context.Context) ([]byte, erro
 			Description: strings.TrimSpace("Tailscale peer (" + peer.OS + ")"),
 			Source:      "tailscale",
 		}
-		if err := normalizeHost(hc, cfg.Defaults); err != nil {
+		if err := normalizeHost(hc, cfg.Defaults, nil); err != nil {
 			continue
 		}
 		cfg.Hosts[alias] = hc
