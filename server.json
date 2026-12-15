@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ridloabelian/mcp-ssh-server",
+  "title": "mcp-ssh-server",
+  "description": "Zero-agent Go SSH & SFTP MCP server with Bash AST policy engine, ProxyJump, and secret redaction.",
+  "websiteUrl": "https://github.com/ridloabelian/mcp-ssh-server#readme",
+  "repository": {
+    "url": "https://github.com/ridloabelian/mcp-ssh-server",
+    "source": "github",
+    "id": "1479485900"
+  },
+  "version": "0.2.0"
+}
