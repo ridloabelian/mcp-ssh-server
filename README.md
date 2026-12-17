@@ -1,5 +1,7 @@
 # mcp-ssh-server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-ridloabelian-mcp-ssh-server-3ada7aa8/badge.svg)](https://www.tensorblock.co/mcp/servers/github-ridloabelian-mcp-ssh-server-3ada7aa8)
+
 A zero-agent, single-binary **Model Context Protocol (MCP)** server in Go for managing multi-host Linux/macOS infrastructure over **SSH & SFTP** — built around real Bash AST policy enforcement, strict `known_hosts` verification, `ProxyJump` support, automatic secret redaction, and atomic SFTP file editing.
 
 ## Design Principles
